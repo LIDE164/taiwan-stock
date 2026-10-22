@@ -1,0 +1,4 @@
+# Optional website futures quotes, loaded only when broker keys are configured.
+# PyPI retains only the newest two patches per line; keep the original 1.5 API
+# line, not an exact patch that can disappear. Not part of requirements.lock.
+shioaji==1.5.*

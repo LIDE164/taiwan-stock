@@ -18,11 +18,14 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 from typing import Any
+from uuid import uuid4
 
 from market_calendar import is_scheduled_session
 from local_credentials import load_local_credentials
+from local_diagnostics import ATTEMPT_ENV, PATH_ENV, read_failure, safe_failure
 from scan_schedule import TPE
 
 ROOT = Path(__file__).resolve().parent
@@ -79,7 +82,7 @@ def scheduled_environment(root: Path = ROOT) -> dict[str, str]:
     environment = dict(os.environ)
     # A developer shell's manual maintenance flag must not force a scheduled
     # rescan. Use explicit --scheduled, not a fabricated GitHub event/run ID.
-    for name in ("FORCE_SCAN", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_REPOSITORY"):
+    for name in ("FORCE_SCAN", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_REPOSITORY", PATH_ENV, ATTEMPT_ENV):
         environment.pop(name, None)
     environment["PYTHONUTF8"] = "1"
     environment["PYTHONUNBUFFERED"] = "1"
@@ -176,25 +179,42 @@ def _bounded_run(command: list[str], *, timeout: float, check: bool = False, **k
 def run_job(job: str, *, root: Path = ROOT, runner: Any = _bounded_run) -> dict[str, Any]:
     command = child_command(job, root)
     try:
-        result = runner(command, cwd=root, env=scheduled_environment(root), timeout=TIMEOUTS[job],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
-                        encoding="utf-8", errors="replace", check=False,
-                        **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}))
-        # Exit zero can mean a holiday, completed backup or a busy lease. It is
-        # not evidence of Telegram delivery; only the cloud receipt proves that.
-        return {"job": job, "status": "process_ok" if result.returncode == 0 else "process_failed",
-                "exit_code": result.returncode}
+        with tempfile.TemporaryDirectory(prefix="taiwan-stock-diagnostic-", ignore_cleanup_errors=True) as directory:
+            attempt = uuid4().hex
+            path = Path(directory) / f"{attempt}.json"
+            environment = scheduled_environment(root)
+            environment.update({PATH_ENV: str(path), ATTEMPT_ENV: attempt})
+            result = runner(command, cwd=root, env=environment, timeout=TIMEOUTS[job],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                            encoding="utf-8", errors="replace", check=False,
+                            **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}))
+            # Exit zero can mean a holiday, completed backup or a busy lease.
+            # Only the cloud receipt proves Telegram delivery.
+            summary: dict[str, Any] = {
+                "job": job, "status": "process_ok" if result.returncode == 0 else "process_failed",
+                "exit_code": result.returncode,
+            }
+            if result.returncode != 0:
+                summary["failure"] = read_failure(path, attempt) or {
+                    "stage": "unknown", "category": "unreported_exit",
+                }
+            return summary
     except subprocess.TimeoutExpired:
-        return {"job": job, "status": "timeout", "exit_code": 124}
+        return {"job": job, "status": "timeout", "exit_code": 124,
+                "failure": {"stage": "process", "category": "timeout"}}
     except OSError:
-        return {"job": job, "status": "launch_failed", "exit_code": 1}
+        return {"job": job, "status": "launch_failed", "exit_code": 1,
+                "failure": {"stage": "process", "category": "launch_error"}}
 
 
 def write_summary(result: dict[str, Any], root: Path = ROOT) -> None:
     directory = root / "logs"
     directory.mkdir(exist_ok=True)
-    # Store only fixed status/exit metadata, never raw child output or secrets.
+    # Store only fixed status/exit metadata and allowlisted diagnostics.
     value: dict[str, Any] = {key: result[key] for key in ("job", "status", "exit_code", "failed_checks") if key in result}
+    failure = safe_failure(result.get("failure"))
+    if failure is not None and result.get("exit_code") != 0:
+        value["failure"] = failure
     value["checked_at"] = datetime.now(TPE).isoformat()
     handler = RotatingFileHandler(directory / "local_schedule.jsonl", maxBytes=100_000,
                                   backupCount=3, encoding="utf-8")

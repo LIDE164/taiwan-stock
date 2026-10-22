@@ -7,6 +7,8 @@ Streamlit-based Taiwan equity scanner with scheduled post-close ranking, technic
 1. Use Python 3.14, matching CI and the generated dependency lock.
 2. Copy `.streamlit/secrets.example.toml` to `.streamlit/secrets.toml` and fill in the required credentials.
 3. Install pinned dependencies with `python -m pip install -r requirements.lock`.
+   For the optional Shioaji futures quote source, also install
+   `python -m pip install -r requirements-broker.txt`.
 4. Start the app with `streamlit run test.py`.
 
 Never commit `.streamlit/secrets.toml`; it is intentionally ignored by Git.
@@ -27,6 +29,17 @@ prices. Both execution paths use the same calendar and delivery ledger.
 `python local_schedule.py --check` only checks local prerequisites; it does not
 send Telegram or write Firestore. Local logs contain bounded status metadata,
 not raw provider responses or secrets. A process exit code is not proof of delivery.
+
+Cloud failure alerts distinguish a failed workflow from the dated scan/delivery
+state. When dependencies, settings and Firestore are usable, they verify the
+saved scan and receipts before saying that the relevant analysis day completed;
+otherwise completion remains explicitly unverified. Scan alerts deduplicate by
+analysis day (including after-midnight recovery); price alerts keep their existing
+per-Taipei-day ledger. Neither resends delivered ranking/price messages. If the
+environment or ledger is unavailable, only a safe GitHub log/step summary is
+written, with Telegram delivery marked unconfirmed; there is no untracked POST
+fallback. GitHub failure emails and Actions remain the diagnostic path for
+installation failures, not a guarantee of Telegram delivery.
 
 `.github/workflows/daily_scan.yml` targets 15:17 Asia/Taipei on weekdays, with 16:17 and 22:17 recovery runs (GitHub may delay execution). Monday through Thursday use the top 300 stocks by daily trading volume; Friday expands the same run to 500. `SCAN_LIMIT=300` or `SCAN_LIMIT=500` can explicitly override this for a manual run. The scanner requires the latest TWII bar to match the calendar-verified completed trading date, rejects stock bars from a different date, and uses a 45-minute Firestore lease plus a 40-minute job timeout so a crashed primary run cannot block the recovery schedule.
 
@@ -321,8 +334,17 @@ coverage run -m unittest discover -s tests -v
 coverage report
 ```
 
-Regenerate the transitive production lock after reviewing upgrades:
+Regenerate the core transitive production lock after reviewing upgrades:
 
 ```powershell
-python -m piptools compile requirements.txt --output-file requirements.lock --strip-extras
+python -m piptools compile requirements-runtime.txt --output-file requirements.lock --strip-extras
 ```
+
+`requirements.txt` includes the core and optional broker requirements so the
+Streamlit deployment retains its existing futures-quote option. Scheduled scans,
+price notices, CI and the webhook use `requirements.lock` without Shioaji: none
+of those paths needs broker login. Shioaji's published retention policy keeps
+only the latest two patches of each release line, so an exact old patch can stop
+installing even with unchanged application code. `requirements-broker.txt`
+follows the original `1.5.*` API line; no trading credentials are used in tests.
+See the [publisher's installation policy](https://pypi.org/project/shioaji/).

@@ -25,12 +25,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: '3.14'
           cache: pip
       - name: 安裝既有專案相依套件
+        id: dependencies
         run: python -m pip install -r requirements.lock
       - name: 載入既有 Firebase 設定
+        id: settings
         env:
           SECRETS_CONTENT: ${{ secrets.STREAMLIT_SECRETS }}
         run: |
@@ -41,14 +44,19 @@ jobs:
           mkdir -p .streamlit
           printf '%s' "$SECRETS_CONTENT" > .streamlit/secrets.toml
       - name: 發送當時段行情（交易日核對、固定名單、防重複）
+        id: prices
         env:
           PYTHONUNBUFFERED: '1'
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python prediction_notifications.py --send
-      - name: 行情通知失敗提醒（每日去重、不重送收件不明訊息）
+      - name: 雲端行情故障核對（每日去重；環境不可用則僅記錄未核實）
         if: failure()
         env:
+          ALERT_PYTHON_OUTCOME: ${{ steps.python.outcome }}
+          ALERT_DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          ALERT_SECRETS_OUTCOME: ${{ steps.settings.outcome }}
+          ALERT_TASK_OUTCOME: ${{ steps.prices.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python notification_health.py

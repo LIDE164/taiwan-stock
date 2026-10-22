@@ -41,22 +41,26 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 設定 Python 環境
+        id: python
         uses: actions/setup-python@v5
         with:
           python-version: '3.14'
           cache: pip
 
       - name: 安裝 Top10 圖片中文字型
+        id: fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
 
       - name: 安裝相依套件
+        id: dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.lock
 
       - name: 建立環境變數與金鑰 (安全寫入版)
+        id: settings
         env:
           SECRETS_CONTENT: ${{ secrets.STREAMLIT_SECRETS }}
         run: |
@@ -68,6 +72,7 @@ jobs:
           printf '%s' "$SECRETS_CONTENT" > .streamlit/secrets.toml
 
       - name: 執行每日 300／每週 500 掃描程式
+        id: scan
         env:
           INPUT_SCAN_LIMIT: ${{ inputs.scan_limit }}
           INPUT_FORCE_RESCAN: ${{ inputs.force_rescan }}
@@ -87,10 +92,15 @@ jobs:
             python scanner.py --scheduled
           fi
 
-      - name: 掃描失敗時發送 Telegram 告警
+      - name: 雲端掃描故障核對（去重告警；環境不可用則僅記錄未核實）
         if: ${{ failure() }}
         continue-on-error: true
         env:
+          ALERT_PYTHON_OUTCOME: ${{ steps.python.outcome }}
+          ALERT_FONTS_OUTCOME: ${{ steps.fonts.outcome }}
+          ALERT_DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          ALERT_SECRETS_OUTCOME: ${{ steps.settings.outcome }}
+          ALERT_TASK_OUTCOME: ${{ steps.scan.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scan_failure_alert.py

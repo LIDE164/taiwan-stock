@@ -57,7 +57,7 @@ GitHub 的手動補跑預設也不強制重掃。只有明確選取 `force_resca
 
 不啟用錯過排程後自動補跑；當下已過時段時不能用現在價格補造早前通知。程式仍依台北當下時間核對安全掃描窗口、發布截止、預測名單適用日與收件紀錄。
 
-檢查「工作排程器」中的最後執行時間／結果，以及 `logs/local_schedule.jsonl` 的固定欄位摘要；若環境未就緒，`failed_checks` 只列出失敗項目名稱。日誌不保留原始子程序輸出或金鑰。也可使用只讀命令：
+檢查「工作排程器」中的最後執行時間／結果，以及 `logs/local_schedule.jsonl` 的固定欄位摘要；若環境未就緒，`failed_checks` 只列出失敗項目名稱。掃描子程序失敗時另記錄白名單 `failure.stage`／`failure.category`（例如 `universe`／`runtime_error`），不保留原始子程序輸出、例外訊息、網址或金鑰。每次執行使用不同識別碼與暫存檔，拒絕沿用舊錯誤；未取得可靠分類時明示 `unknown`／`unreported_exit`。也可使用只讀命令：
 
 ```powershell
 Get-ScheduledTask -TaskName 'TaiwanStock-DailyScan','TaiwanStock-PredictionPrices' | Get-ScheduledTaskInfo

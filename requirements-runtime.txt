@@ -1,0 +1,13 @@
+# Shared scanner, notification, webhook and web application dependencies.
+# Optional broker quotes must never block unattended scans/notifications.
+streamlit>=1.58,<2
+pandas>=2.2,<4
+numpy>=1.26,<3
+yfinance>=0.2.40,<2
+requests>=2.31,<3
+plotly>=5.20,<7
+pillow>=12,<13
+streamlit-autorefresh>=1.0,<2
+firebase-admin>=6.5,<8
+starlette>=0.47,<2
+uvicorn>=0.30,<1

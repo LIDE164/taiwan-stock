@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import local_schedule as local
+import local_diagnostics as diagnostic
 
 
 class LocalScheduleTests(unittest.TestCase):
@@ -49,10 +50,85 @@ class LocalScheduleTests(unittest.TestCase):
     def test_schedule_does_not_inherit_forced_scan_or_forge_github_identity(self):
         with patch.dict(local.os.environ, {"FORCE_SCAN": "1", "GITHUB_EVENT_NAME": "schedule",
                                          "GITHUB_RUN_ID": "123", "GITHUB_REPOSITORY": "x/y",
+                                         diagnostic.PATH_ENV: "stale.json", diagnostic.ATTEMPT_ENV: "old-run",
                                          "TELEGRAM_BOT_TOKEN": "private"}, clear=True):
             env = local.scheduled_environment()
         self.assertEqual(env["TELEGRAM_BOT_TOKEN"], "private")
         self.assertFalse(set(env) & {"FORCE_SCAN", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID", "GITHUB_REPOSITORY"})
+        self.assertNotIn(diagnostic.PATH_ENV, env)
+        self.assertNotIn(diagnostic.ATTEMPT_ENV, env)
+
+    def test_failed_child_retains_only_current_allowlisted_diagnostic_and_cleans_sidecar(self):
+        paths = []
+        attempts = []
+
+        def runner(_command, **kwargs):
+            environment = kwargs["env"]
+            paths.append(Path(environment[diagnostic.PATH_ENV]))
+            attempts.append(environment[diagnostic.ATTEMPT_ENV])
+            diagnostic.set_diagnostic_stage("universe")
+            diagnostic.report_failure(RuntimeError("https://api.telegram.org/botFAKE_TOKEN private_key=FAKE_KEY"), environment)
+            return Mock(returncode=1, stdout="FAKE_TOKEN", stderr="FAKE_KEY")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for _ in range(2):
+                result = local.run_job("scan", root=root, runner=runner)
+                self.assertEqual(result["failure"], {"stage": "universe", "category": "runtime_error"})
+                local.write_summary(result, root)
+            text = (root / "logs" / "local_schedule.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertTrue(all(not path.parent.exists() for path in paths))
+        for secret in ("FAKE_TOKEN", "FAKE_KEY", "https://", attempts[0], str(paths[0])):
+            self.assertNotIn(secret, text)
+
+    def test_stale_attempt_success_and_missing_sidecar_cannot_reuse_failure(self):
+        def stale_runner(_command, **kwargs):
+            path = Path(kwargs["env"][diagnostic.PATH_ENV])
+            path.write_text(json.dumps({"schema": 1, "attempt_id": "old-attempt", "stage": "universe",
+                                        "category": "runtime_error"}), encoding="utf-8")
+            return Mock(returncode=1)
+
+        result = local.run_job("scan", runner=stale_runner)
+        self.assertEqual(result["failure"], {"stage": "unknown", "category": "unreported_exit"})
+        result = local.run_job("scan", runner=Mock(return_value=Mock(returncode=1)))
+        self.assertEqual(result["failure"]["category"], "unreported_exit")
+
+        def success_runner(_command, **kwargs):
+            diagnostic.report_failure(RuntimeError("private"), kwargs["env"])
+            return Mock(returncode=0)
+
+        self.assertNotIn("failure", local.run_job("scan", runner=success_runner))
+
+    def test_timeout_and_launch_failure_override_sidecar_and_cleanup_the_attempt(self):
+        for error, category in ((subprocess.TimeoutExpired("private", 3), "timeout"),
+                                (OSError("private"), "launch_error")):
+            paths = []
+
+            def runner(_command, **kwargs):
+                paths.append(Path(kwargs["env"][diagnostic.PATH_ENV]))
+                diagnostic.report_failure(RuntimeError("private"), kwargs["env"])
+                raise error
+
+            result = local.run_job("scan", runner=runner)
+            self.assertEqual(result["failure"], {"stage": "process", "category": category})
+            self.assertFalse(paths[0].parent.exists())
+
+    def test_real_offline_child_hook_keeps_only_safe_failure_metadata(self):
+        def runner(_command, **kwargs):
+            # Exercise a real child/excepthook without importing any production
+            # scanner, cloud client or notification provider.
+            return local._bounded_run([
+                local.sys.executable, "-X", "utf8", "-c",
+                "from local_diagnostics import install_failure_reporter, set_diagnostic_stage; "
+                "install_failure_reporter(); set_diagnostic_stage('benchmark_validation'); "
+                "raise RuntimeError('https://api.telegram.org/botFAKE_TOKEN private_key=FAKE_KEY')",
+            ], **kwargs)
+
+        result = local.run_job("scan", runner=runner)
+        self.assertEqual(result["status"], "process_failed")
+        self.assertEqual(result["failure"], {"stage": "benchmark_validation", "category": "runtime_error"})
+        self.assertNotIn("FAKE_", json.dumps(result))
 
     def test_child_output_cannot_leak_into_summary(self):
         for returncode in (0, 1):
@@ -109,6 +185,23 @@ class LocalScheduleTests(unittest.TestCase):
         self.assertNotIn("private-token", text)
         self.assertEqual(json.loads(text)["exit_code"], 1)
         self.assertIn("+08:00", json.loads(text)["checked_at"])
+
+    def test_summary_revalidates_diagnostic_and_never_records_success_as_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for exit_code, failure in (
+                (1, {"stage": "FAKE_KEY", "category": "runtime_error"}),
+                (1, {"stage": "universe", "category": "runtime_error", "message": "FAKE_KEY"}),
+                (0, {"stage": "universe", "category": "runtime_error"}),
+            ):
+                local.write_summary({"job": "scan", "status": "process_failed", "exit_code": exit_code,
+                                     "failure": failure}, root)
+            text = (root / "logs" / "local_schedule.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("FAKE_KEY", text)
+        lines = [json.loads(line) for line in text.splitlines()]
+        self.assertNotIn("failure", lines[0])
+        self.assertEqual(lines[1]["failure"], {"stage": "universe", "category": "runtime_error"})
+        self.assertNotIn("failure", lines[2])
 
     def test_cloud_backup_keeps_schedule_and_does_not_force_manual_retry_by_default(self):
         workflow = (local.ROOT / ".github" / "workflows" / "daily_scan.yml").read_text(encoding="utf-8")

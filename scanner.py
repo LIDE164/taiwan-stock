@@ -1,4 +1,9 @@
 # scanner.py - 雲端自動掃描機器人
+from local_diagnostics import install_failure_reporter, set_diagnostic_stage
+
+if __name__ == "__main__":
+    install_failure_reporter()
+
 import firebase_admin
 from firebase_admin import credentials, firestore
 import yfinance as yf
@@ -111,6 +116,7 @@ def init_firestore():
         return None
 
 
+set_diagnostic_stage("configuration")
 db = init_firestore()
 FINMIND_TOKEN = get_secret("FINMIND_TOKEN")
 
@@ -1524,8 +1530,10 @@ def run_daily_scan(
     force = bool(force or os.getenv("FORCE_SCAN") == "1")
     clock = clock or (lambda: datetime.now(TPE))
     started_at = clock()
+    set_diagnostic_stage("configuration")
     if db is None and not allow_local:
         raise RuntimeError("Firestore 初始化失敗；排程掃描已中止，避免 GitHub Actions 誤判成功")
+    set_diagnostic_stage("schedule")
     if not allow_intraday and not should_run_postclose_scan(started_at):
         if ((scheduled or os.getenv("GITHUB_EVENT_NAME") == "schedule")
                 and is_scheduled_session(started_at.astimezone(TPE).date()) is True):
@@ -1550,6 +1558,7 @@ def run_daily_scan(
     # missing evidence continues through the normal source-date safeguards.
     # Explicit rescan/resend requests and offline intraday tests keep their path.
     if window is not None and not force and not resend_telegram:
+        set_diagnostic_stage("completion_check")
         completed_rows = _completed_late_backup_rows(started_at)
         if completed_rows is not None:
             # This is a read-only no-op, not a publication; crossing 09:00
@@ -1559,6 +1568,7 @@ def run_daily_scan(
             return completed_rows
 
     twii_close, twii_ma20, twii_ma60 = 0.0, 0.0, 0.0
+    set_diagnostic_stage("benchmark_fetch")
     twii_df = None
     try:
         twii_df = call_with_backoff(lambda: yf.Ticker("^TWII").history(
@@ -1570,6 +1580,7 @@ def run_daily_scan(
         twii_df = recover_completed_bar(twii_df, "^TWII", window.analysis_date.isoformat(),
                                         now=started_at, indicators=False)
 
+    set_diagnostic_stage("benchmark_validation")
     scan_date_str = latest_trading_date(twii_df.index) if twii_df is not None and not twii_df.empty else ""
     if not scan_date_str:
         raise RuntimeError("無法確認最新實際交易日，本次不寫入掃描結果")
@@ -1580,6 +1591,7 @@ def run_daily_scan(
         )
     # Reconcile before acquiring the lease or writing any scan/tracker data. A stale
     # provider predecessor must not permanently exclude already tracked positions.
+    set_diagnostic_stage("benchmark_history")
     twii_df = reconcile_benchmark_history(twii_df, _load_saved_benchmarks(scan_date_str))
     if len(twii_df) >= 60:
         twii_close = float(twii_df['Close'].iloc[-1])
@@ -1591,8 +1603,10 @@ def run_daily_scan(
     if not benchmark_context:
         raise RuntimeError("無法確認大盤基準行情，本次不寫入掃描結果")
 
+    set_diagnostic_stage("prior_scan_read")
     previous_payload = _load_daily_scan_doc()
     publish_guard()
+    set_diagnostic_stage("lease")
     if not _acquire_scan_lease(scan_date_str, force=force):
         if previous_payload.get("scan_date") == scan_date_str:
             snapshot = db.collection("system_locks").document("daily_scan").get()
@@ -1609,6 +1623,7 @@ def run_daily_scan(
             logging.info("%s 已核實完成，沿用完整結果並僅重試未寄送通知。", scan_date_str)
             if send_telegram:
                 publish_guard()
+                set_diagnostic_stage("notifications")
                 send_daily_notifications(
                     previous_payload.get("data", []),
                     scan_date_str,
@@ -1625,6 +1640,7 @@ def run_daily_scan(
         logging.warning("延遲盤前補掃：分析日 %s，實際開始 %s；不回填分析日晚間的可用時間。",
                         scan_date_str, window.started_at.isoformat())
     try:
+        set_diagnostic_stage("universe")
         ranked_tickers = fetch_top_stocks(universe_limit, expected_date=scan_date_str if window is not None else "")
         if len(ranked_tickers) < universe_limit:
             raise RuntimeError(
@@ -1635,11 +1651,13 @@ def run_daily_scan(
             raise RuntimeError(
                 f"掃描池去重後僅 {len(pool)}/{universe_limit} 檔，已中止以避免產生不完整榜單"
             )
+        set_diagnostic_stage("stock_prices")
         price_data = fetch_stock_data_batch(pool)
     except Exception as e:
         _finish_scan_lease(scan_date_str, "failed", 0, e)
         raise
     scan_results = []
+    set_diagnostic_stage("analysis")
     previous_streaks, previous_ranks, same_day_rerun = previous_scan_state(previous_payload, scan_date_str)
 
     def process_stock(stock):
@@ -1942,6 +1960,7 @@ def run_daily_scan(
                 result["Scan_Mode"] = execution["scan_mode"]
                 result["Scan_Delayed_Recovery"] = execution["delayed_recovery"]
 
+        set_diagnostic_stage("persistence")
         _write_daily_scan_doc(
             scan_results,
             scan_date=scan_date_str,
@@ -1978,6 +1997,7 @@ def run_daily_scan(
     _finish_scan_lease(scan_date_str, "completed", len(scan_results))
     if send_telegram:
         publish_guard()
+        set_diagnostic_stage("notifications")
         send_daily_notifications(scan_results, scan_date_str, resend=resend_telegram)
     logging.info(f"✅ 掃描完成！共篩選出 {len(scan_results)} 檔標的。")
     return scan_results
