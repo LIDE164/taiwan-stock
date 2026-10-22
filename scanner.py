@@ -7,6 +7,7 @@ if __name__ == "__main__":
 import firebase_admin
 from firebase_admin import credentials, firestore
 import yfinance as yf
+from numbers import Real
 import pandas as pd
 import concurrent.futures
 import logging
@@ -955,13 +956,31 @@ def reconcile_benchmark_history(
             raise ValueError("已保存大盤價位無效")
         if day in positions:
             provider = result.loc[positions[day]]
-            # Saved contexts use two decimals; permit rounding, not a changed price.
-            if any(
-                key not in provider or not math.isfinite(float(provider[key]))
-                or abs(float(provider[key]) - value) > 0.011
-                for key, value in (("Close", close), ("Open", open_price))
-            ):
-                raise ValueError(f"大盤 {day} 既有與保存價位不一致，本次不寫入")
+            missing = {}
+            # keepna=True may retain a real session as an empty row. Restore
+            # only its missing Open/Close, while checking every present price
+            # before filling either field. Other OHLCV columns stay untouched.
+            for key, value in (("Close", close), ("Open", open_price)):
+                if key not in provider:
+                    raise ValueError(f"大盤 {day} 既有與保存價位不一致，本次不寫入")
+                observed = provider[key]
+                if observed is None or (isinstance(observed, Real) and math.isnan(observed)):
+                    missing[key] = value
+                    continue
+                try:
+                    observed_price = float(observed)
+                except (TypeError, ValueError):
+                    raise ValueError(f"大盤 {day} 既有與保存價位不一致，本次不寫入") from None
+                # Saved contexts use two decimals; permit rounding only.
+                # Inf, numeric-looking NaN strings and nonpositive values are
+                # invalid observations, not missing values eligible for repair.
+                if (not math.isfinite(observed_price) or observed_price <= 0
+                        or abs(observed_price - value) > 0.011):
+                    raise ValueError(f"大盤 {day} 既有與保存價位不一致，本次不寫入")
+            for key, value in missing.items():
+                result.loc[positions[day], key] = value
+            if missing:
+                restored.append({"date": day, "source": str(context.get("source") or "saved_benchmark")})
             continue
         stamp = pd.Timestamp(day)
         if isinstance(result.index, pd.DatetimeIndex) and result.index.tz is not None:

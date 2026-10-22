@@ -54,6 +54,90 @@ class BenchmarkReconciliationTests(unittest.TestCase):
         pd.testing.assert_frame_equal(result[frame.columns], frame)
         self.assertEqual(result.attrs["restored_benchmark_observations"], [])
 
+    def test_existing_nan_row_restores_only_saved_open_close_and_recalculates_ma(self):
+        complete = self.frame()
+        frame = complete.copy(deep=True)
+        frame.loc["2026-09-22", ["Open", "Close", "High", "Low", "Volume"]] = float("nan")
+        frame["MA20"] = -1.0
+        frame["MA60"] = -1.0
+        original = frame.copy(deep=True)
+        context = self.context(complete)
+        result = scanner.reconcile_benchmark_history(frame, [context, dict(context, source="duplicate")])
+        self.assertEqual(len(result), len(frame))
+        self.assertEqual(result.loc["2026-09-22", "Open"], context["open"])
+        self.assertEqual(result.loc["2026-09-22", "Close"], context["close"])
+        pd.testing.assert_frame_equal(result[["High", "Low", "Volume"]], frame[["High", "Low", "Volume"]])
+        pd.testing.assert_frame_equal(frame, original)
+        self.assertAlmostEqual(result["MA20"].iloc[-1], complete["Close"].tail(20).mean())
+        self.assertAlmostEqual(result["MA60"].iloc[-1], complete["Close"].tail(60).mean())
+        self.assertEqual(result.attrs["restored_benchmark_observations"], [{
+            "date": "2026-09-22", "source": context["source"],
+        }])
+        self.assertEqual(scanner.build_benchmark_context(result)["previous_close"], context["close"])
+
+    def test_partial_none_or_nan_keeps_valid_provider_price_and_other_columns(self):
+        for missing_key, present_key in (("Open", "Close"), ("Close", "Open")):
+            for missing_value in (None, float("nan")):
+                with self.subTest(missing_key=missing_key, missing_value=missing_value):
+                    complete = self.frame()
+                    context = self.context(complete)
+                    frame = complete.astype(object)
+                    frame.loc["2026-09-22", missing_key] = missing_value
+                    frame.loc["2026-09-22", present_key] += 0.004
+                    original = frame.copy(deep=True)
+                    result = scanner.reconcile_benchmark_history(frame, [context])
+                    self.assertEqual(result.loc["2026-09-22", missing_key], context[missing_key.lower()])
+                    self.assertEqual(result.loc["2026-09-22", present_key], frame.loc["2026-09-22", present_key])
+                    pd.testing.assert_frame_equal(result[["High", "Low", "Volume"]], frame[["High", "Low", "Volume"]])
+                    pd.testing.assert_frame_equal(frame, original)
+
+    def test_partial_nan_with_valid_price_conflict_still_fails_without_mutating_inputs(self):
+        for missing_key, conflict_key in (("Open", "Close"), ("Close", "Open")):
+            with self.subTest(missing_key=missing_key):
+                frame = self.frame()
+                context = self.context(frame)
+                saved_original = dict(context)
+                frame.loc["2026-09-22", missing_key] = float("nan")
+                frame.loc["2026-09-22", conflict_key] += 1.0
+                original = frame.copy(deep=True)
+                with self.assertRaisesRegex(ValueError, "不一致"):
+                    scanner.reconcile_benchmark_history(frame, [context])
+                pd.testing.assert_frame_equal(frame, original)
+                self.assertEqual(context, saved_original)
+
+    def test_nan_recovery_does_not_allow_conflicting_duplicate_saved_contexts(self):
+        frame = self.frame()
+        context = self.context(frame)
+        frame.loc["2026-09-22", ["Open", "Close"]] = float("nan")
+        original = frame.copy(deep=True)
+        for key in ("open", "close"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "不一致"):
+                scanner.reconcile_benchmark_history(frame, [context, dict(context, **{key: context[key] + 1})])
+        pd.testing.assert_frame_equal(frame, original)
+
+    def test_invalid_provider_prices_are_not_treated_as_missing(self):
+        for invalid in (float("inf"), float("-inf"), "nan", "garbage", 0, -1):
+            for key in ("Open", "Close"):
+                with self.subTest(invalid=invalid, key=key):
+                    frame = self.frame().astype(object)
+                    context = self.context(frame)
+                    frame.loc["2026-09-22", key] = invalid
+                    frame.loc["2026-09-22", "Open" if key == "Close" else "Close"] = float("nan")
+                    original = frame.copy(deep=True)
+                    with self.assertRaisesRegex(ValueError, "不一致"):
+                        scanner.reconcile_benchmark_history(frame, [context])
+                    pd.testing.assert_frame_equal(frame, original)
+
+    def test_nan_without_saved_evidence_or_on_current_day_is_not_filled(self):
+        complete = self.frame()
+        frame = complete.copy(deep=True)
+        frame.loc["2026-09-22", ["Open", "Close"]] = float("nan")
+        frame.loc["2026-09-23", ["Open", "Close"]] = float("nan")
+        contexts = [self.context(complete, "2026-09-23"), dict(self.context(complete), date="2026-09-24")]
+        result = scanner.reconcile_benchmark_history(frame, contexts)
+        pd.testing.assert_frame_equal(result[frame.columns], frame)
+        self.assertEqual(result.attrs["restored_benchmark_observations"], [])
+
     def test_provider_saved_conflict_is_fail_closed(self):
         frame = self.frame()
         context = self.context(frame)
