@@ -32,8 +32,8 @@ from chunked_firestore import (
     load_chunked_items,
     manifest_chunk_ids,
 )
-from completed_daily_bar import daily_bar_complete, merge_completed_daily_bar
-from official_scan_universe import parse_twse_daily_universe
+from completed_daily_bar import daily_bar_complete, drop_verified_closed_placeholders, merge_completed_daily_bar
+from official_scan_universe import parse_tpex_daily_universe, parse_twse_daily_universe
 from data_providers import fetch_financial_quality, fetch_institutional_rows, fetch_revenue_growth
 from entry_readiness import READY_STATUS, build_entry_readiness
 from legacy_entry_readiness import build_legacy_entry_plan
@@ -387,7 +387,18 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
         tpex_payload = res2.json()
         if not isinstance(tpex_payload, list) or not tpex_payload:
             raise ValueError("上櫃行情回應為空或格式錯誤")
-        _validate_universe_date(tpex_payload, "SecuritiesCompanyCode", expected_date)
+        try:
+            _validate_universe_date(tpex_payload, "SecuritiesCompanyCode", expected_date)
+        except ValueError:
+            dated_response = http_get(
+                "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",
+                params={"date": expected_date.replace("-", "/"), "response": "json"},
+                timeout=10,
+            )
+            dated_response.raise_for_status()
+            tpex_payload = parse_tpex_daily_universe(dated_response.json(), expected_date)
+            _validate_universe_date(tpex_payload, "SecuritiesCompanyCode", expected_date)
+            logging.info("上櫃 OpenAPI 日期未更新，改用已核對 %s 的官方指定日成交量。", expected_date)
         for item in tpex_payload:
             code = str(item.get("SecuritiesCompanyCode") or "").strip()
             if code:
@@ -511,6 +522,7 @@ def get_stock_data(ticker_number, *, expected_date=""):
         
         df.index = pd.to_datetime(df.index.strftime('%Y-%m-%d'))
         df = df[~df.index.duplicated(keep='last')]
+        df = drop_verified_closed_placeholders(df)
         df = recover_completed_bar(df, preferred_symbol, expected_date, indicators=False)
         df = df.dropna(subset=['Close'])
         return apply_technical_indicators(df)
@@ -548,6 +560,7 @@ def fetch_stock_data_batch(tickers, chunk_size=50):
                         continue
                 else:
                     frame = raw.copy()
+                frame = drop_verified_closed_placeholders(frame)
                 # Keep the latest partial observation until the merger checks
                 # its non-null fields; dropping it could hide a price conflict.
                 frame = frame[frame['Close'].notna() | (frame.index == frame.index.max())]
@@ -1036,6 +1049,8 @@ def build_benchmark_context(frame: pd.DataFrame | None) -> dict[str, Any]:
     if restored:
         context["source"] = str(context.get("source") or "Yahoo ^TWII") + " + saved benchmark observations"
         context["restored_observations"] = restored
+    if frame.attrs.get("ignored_closed_session_dates"):
+        context["ignored_closed_session_dates"] = list(frame.attrs["ignored_closed_session_dates"])
     return context
 
 
@@ -1595,6 +1610,10 @@ def run_daily_scan(
     except Exception as e:
         logging.error("雷達獲取大盤加權指數失敗: %s", e)
 
+    twii_df = drop_verified_closed_placeholders(twii_df)
+    if twii_df is not None and twii_df.attrs.get("ignored_closed_session_dates"):
+        logging.info("大盤已略過已核實休市的全空行情列：%s",
+                     ", ".join(twii_df.attrs["ignored_closed_session_dates"]))
     if window is not None:
         twii_df = recover_completed_bar(twii_df, "^TWII", window.analysis_date.isoformat(),
                                         now=started_at, indicators=False)
@@ -1617,7 +1636,7 @@ def run_daily_scan(
         twii_ma20 = float(twii_df['MA20'].iloc[-1])
         twii_ma60 = float(twii_df['MA60'].iloc[-1])
     if not all(math.isfinite(value) and value > 0 for value in (twii_close, twii_ma20, twii_ma60)):
-        raise RuntimeError("無法確認最新實際交易日，本次不寫入掃描結果")
+        raise RuntimeError("大盤收盤價或 MA20／MA60 無法驗證（歷史不足或仍有缺值），本次不寫入掃描結果")
     benchmark_context = build_benchmark_context(twii_df)
     if not benchmark_context:
         raise RuntimeError("無法確認大盤基準行情，本次不寫入掃描結果")

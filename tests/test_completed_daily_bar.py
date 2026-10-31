@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
-from completed_daily_bar import merge_completed_daily_bar, TPE
+from completed_daily_bar import drop_verified_closed_placeholders, merge_completed_daily_bar, TPE
 
 
 def frame(days, *, actions=True):
@@ -17,6 +17,65 @@ def frame(days, *, actions=True):
     if actions:
         data.update({"Dividends": [0.0] * len(days), "Stock Splits": [0.0] * len(days)})
     return pd.DataFrame(data, index=pd.DatetimeIndex(days))
+
+
+class ClosedPlaceholderTests(unittest.TestCase):
+    def test_yfinance_zero_volume_typhoon_placeholder_does_not_poison_ma(self):
+        history = frame(pd.bdate_range(end="2026-10-27", periods=70))
+        history.loc["2026-10-23", ["Open", "High", "Low", "Close"]] = float("nan")
+        history.loc["2026-10-23", "Volume"] = 0
+        original = deepcopy(history)
+        self.assertTrue(pd.isna(history["Close"].rolling(60).mean().iloc[-1]))
+        cleaned = drop_verified_closed_placeholders(history)
+        self.assertEqual(cleaned.attrs["ignored_closed_session_dates"], ["2026-10-23"])
+        self.assertEqual(cleaned["Close"].rolling(60).mean().iloc[-1], 103.0)
+        assert_frame_equal(history, original)
+
+    def test_nonzero_volume_cannot_be_discarded_even_when_verified_closed_and_unpriced(self):
+        history = frame(["2026-10-23"])
+        history.loc[:, ["Open", "High", "Low", "Close"]] = float("nan")
+        original = deepcopy(history)
+        cleaned = drop_verified_closed_placeholders(history)
+        assert_frame_equal(cleaned, original)
+
+    def test_verified_typhoon_placeholder_is_removed_without_inventing_a_bar(self):
+        history = frame(["2026-10-22", "2026-10-23", "2026-10-27"])
+        history.loc["2026-10-23", ["Open", "High", "Low", "Close", "Volume"]] = float("nan")
+        history.attrs = {"source": "Yahoo", "diagnostic": {"count": 1}}
+        original = deepcopy(history)
+        cleaned = drop_verified_closed_placeholders(history)
+        self.assertEqual(list(cleaned.index.strftime("%Y-%m-%d")), ["2026-10-22", "2026-10-27"])
+        assert_frame_equal(cleaned, history.drop(pd.Timestamp("2026-10-23")))
+        self.assertEqual(cleaned.attrs["ignored_closed_session_dates"], ["2026-10-23"])
+        self.assertEqual(cleaned.attrs["diagnostic"], {"count": 1})
+        assert_frame_equal(history, original)
+
+    def test_partial_observations_real_sessions_and_unknown_years_remain_visible(self):
+        history = frame(["2026-10-22", "2026-10-23", "2026-10-26", "2026-10-27", "2027-01-04"])
+        history.loc[:, ["Open", "High", "Low", "Close", "Volume"]] = float("nan")
+        history.loc["2026-10-23", "Open"] = 100
+        original = deepcopy(history)
+        cleaned = drop_verified_closed_placeholders(history)
+        self.assertEqual(list(cleaned.index.strftime("%Y-%m-%d")), [
+            "2026-10-22", "2026-10-23", "2026-10-27", "2027-01-04",
+        ])
+        self.assertEqual(cleaned.attrs["ignored_closed_session_dates"], ["2026-10-26"])
+        assert_frame_equal(history, original)
+
+    def test_missing_ohlcv_schema_is_not_interpreted_as_a_closed_placeholder(self):
+        history = frame(["2026-10-23"]).drop(columns=["Volume"])
+        history.loc[:, :] = float("nan")
+        self.assertIs(drop_verified_closed_placeholders(history), history)
+        self.assertIsNone(drop_verified_closed_placeholders(None))
+
+    def test_timezone_aware_placeholder_uses_the_taipei_market_date(self):
+        history = frame(["2026-10-22", "2026-10-23", "2026-10-27"])
+        history.loc["2026-10-23", ["Open", "High", "Low", "Close", "Volume"]] = float("nan")
+        history.index = history.index.tz_localize(TPE).tz_convert("UTC")
+        cleaned = drop_verified_closed_placeholders(history)
+        self.assertEqual(cleaned.attrs["ignored_closed_session_dates"], ["2026-10-23"])
+        self.assertEqual(str(cleaned.index.tz), "UTC")
+        self.assertEqual(len(cleaned), 2)
 
 
 class CompletedDailyBarTests(unittest.TestCase):

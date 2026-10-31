@@ -7,6 +7,37 @@ import scanner
 
 
 class BenchmarkReconciliationTests(unittest.TestCase):
+    def test_post_typhoon_scan_validates_ma_and_actual_predecessor_before_lease(self):
+        index = pd.bdate_range(end="2026-10-27", periods=70, tz="Asia/Taipei")
+        frame = pd.DataFrame({
+            "Open": [100.0 + number for number in range(70)],
+            "Close": [101.0 + number for number in range(70)],
+            "High": [103.0 + number for number in range(70)],
+            "Low": [99.0 + number for number in range(70)],
+            "Volume": [10000] * 70,
+        }, index=index)
+        frame.loc["2026-10-23", ["Open", "High", "Low", "Close"]] = float("nan")
+        frame.loc["2026-10-23", "Volume"] = 0
+        frame = frame.drop(pd.Timestamp("2026-10-26", tz="Asia/Taipei"))
+        original = frame.copy(deep=True)
+        with (
+            patch.object(scanner, "db", object()),
+            patch.object(scanner, "call_with_backoff", return_value=frame),
+            patch.object(scanner, "_load_saved_benchmarks", return_value=[]),
+            patch.object(scanner, "_load_daily_scan_doc", return_value={}),
+            patch.object(scanner, "_acquire_scan_lease", return_value=False) as lease,
+            patch.object(scanner, "build_benchmark_context", wraps=scanner.build_benchmark_context) as context,
+        ):
+            result = scanner.run_daily_scan(force=True, allow_intraday=True)
+        self.assertEqual(result, [])
+        lease.assert_called_once_with("2026-10-27", force=True)
+        cleaned = context.call_args.args[0]
+        benchmark = scanner.build_benchmark_context(cleaned)
+        self.assertEqual(benchmark["previous_trading_date"], "2026-10-22")
+        self.assertEqual(benchmark["ignored_closed_session_dates"], ["2026-10-23"])
+        self.assertEqual(benchmark["ma60"], round(frame.dropna(subset=["Close"])["Close"].tail(60).mean(), 2))
+        pd.testing.assert_frame_equal(frame, original)
+
     def frame(self):
         index = pd.bdate_range(end="2026-09-23", periods=65, tz="Asia/Taipei")
         return pd.DataFrame({

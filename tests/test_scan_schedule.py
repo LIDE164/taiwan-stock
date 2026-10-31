@@ -33,13 +33,15 @@ class ScanScheduleTests(unittest.TestCase):
                 self.assertEqual(window.publish_before, local("2026-10-07T09:00:00"))
 
     def test_recovery_skips_verified_weekends_and_market_holidays(self):
-        cases = {"2026-10-05T05:30:00": "2026-10-02", "2026-09-29T01:00:00": "2026-09-24"}
+        cases = {"2026-10-05T05:30:00": "2026-10-02", "2026-09-29T01:00:00": "2026-09-24",
+                 "2026-10-27T08:05:00": "2026-10-22"}
         for moment, expected in cases.items():
             with self.subTest(moment=moment):
                 self.assertEqual(scan_window(local(moment)).analysis_date.isoformat(), expected)
 
     def test_closed_day_daytime_is_a_safe_noop(self):
-        for moment in ("2026-10-09T15:00:00", "2026-10-10T16:00:00", "2026-10-11T09:00:00"):
+        for moment in ("2026-10-09T15:00:00", "2026-10-10T16:00:00", "2026-10-11T09:00:00",
+                       "2026-10-23T15:17:00"):
             with self.subTest(moment=moment):
                 self.assertIsNone(scan_window(local(moment)))
 

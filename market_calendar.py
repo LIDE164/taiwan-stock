@@ -1,8 +1,8 @@
-"""Offline TWSE scheduled sessions, not confirmation that the market opened.
+"""Offline TWSE sessions with explicitly verified emergency closures.
 
 The 2026 dates were verified against the official annual schedule on 2026-09-29.
-Only scheduled closures are covered: emergency/typhoon closures must still be
-confirmed with dated market data. Unknown years deliberately return ``None``;
+Emergency closures are added only after checking a dated official announcement.
+Other emergency/typhoon closures still require verification. Unknown years return ``None``;
 weekdays alone are not evidence of a Taiwan stock-exchange trading session.
 """
 
@@ -16,7 +16,14 @@ CALENDAR_SOURCE = (
     "?response=json&queryYear=2026"
 )
 CALENDAR_VERIFIED_ON = "2026-09-29"
-CALENDAR_LIMITATION = "官方預定交易日；不含臨時天然災害或其他緊急休市。"
+CALENDAR_LIMITATION = "官方預定交易日及已核實臨時休市；未收錄的緊急休市仍須另行核對。"
+EMERGENCY_CLOSURE_SOURCES = {
+    "2026-10-23": (
+        "https://www.twse.com.tw/staticFiles/news/news/tsecnews/"
+        "8a8216d6a0fa351b01a1638507940202.pdf"
+    ),
+}
+EMERGENCY_CLOSURES_VERIFIED_ON = "2026-10-27"
 
 # Official response: queryYear=2026, title="115 年市場開休市日期".
 # Its three open-session notices (Jan 2, Feb 11, Feb 23) are NOT closures.
@@ -52,7 +59,9 @@ def is_scheduled_session(value: Any) -> bool | None:
     parsed = _parse_date(value)
     if parsed is None or parsed.year not in _CLOSED_DATES_BY_YEAR:
         return None
-    return parsed.weekday() < 5 and parsed.isoformat() not in _CLOSED_DATES_BY_YEAR[parsed.year]
+    return (parsed.weekday() < 5
+            and parsed.isoformat() not in _CLOSED_DATES_BY_YEAR[parsed.year]
+            and parsed.isoformat() not in EMERGENCY_CLOSURE_SOURCES)
 
 
 def next_scheduled_session(analysis_date: Any) -> date | None:

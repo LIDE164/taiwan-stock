@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from official_scan_universe import parse_twse_daily_universe
+from official_scan_universe import parse_tpex_daily_universe, parse_twse_daily_universe
 
 
 def report():
@@ -19,6 +19,103 @@ def report():
             {"fields": [], "data": []},
         ],
     }
+
+
+def tpex_report():
+    fields = ["代號", "名稱", "收盤", "漲跌", "開盤", "最高", "最低", "均價", "成交股數", "成交金額(元)",
+              "成交筆數", "最後買價", "最後買量(張數)", "最後賣價", "最後賣量(張數)", "發行股數",
+              "次日 參考價", "次日 漲停價", "次日 跌停價"]
+    row = ["6488", "環球晶", "450", "0", "445", "455", "440", "448", "2,000", "896000", "7",
+           "449", "1", "450", "2", "480000000", "450", "495", "405"]
+    zero = list(row)
+    zero[0], zero[1], zero[8] = "1234", "無成交股票", "0"
+    etf = list(row)
+    etf[0], etf[1], etf[8] = "006201", "ETF", "100"
+    warrant = list(row)
+    warrant[0], warrant[1], warrant[8] = "75001P", "權證", "10"
+    return {
+        "stat": "ok", "date": "20261027", "flagField": "",
+        "tables": [{"title": "上櫃股票行情", "date": "115/10/27", "listedCompanies": "2", "totalCount": 4,
+                    "fields": fields, "data": [row, zero, etf, warrant]},
+                   {"title": "管理股票", "totalCount": 0, "fields": fields, "data": []}],
+    }
+
+
+class TpexOfficialScanUniverseTests(unittest.TestCase):
+    def setUp(self):
+        blocked = patch("requests.sessions.Session.request", side_effect=AssertionError("network forbidden"))
+        blocked.start()
+        self.addCleanup(blocked.stop)
+        self.payload = tpex_report()
+
+    def parse(self, payload=None, expected="2026-10-27"):
+        return parse_tpex_daily_universe(self.payload if payload is None else payload, expected)
+
+    def test_actual_tpex_fields_and_both_response_dates_are_verified_without_mutating(self):
+        original = deepcopy(self.payload)
+        rows = self.parse()
+        self.assertEqual(rows[0], {"SecuritiesCompanyCode": "6488", "CompanyName": "環球晶",
+                                   "TradingShares": "2000", "Date": "1151027"})
+        self.assertEqual(rows[1]["TradingShares"], "0")
+        self.assertEqual([row["SecuritiesCompanyCode"] for row in rows], ["6488", "1234", "006201", "75001P"])
+        self.assertEqual(self.payload, original)
+        self.payload["tables"].reverse()
+        self.assertEqual(self.parse(), rows)
+
+    def test_missing_stale_invalid_or_wrong_status_metadata_is_rejected(self):
+        for key, value in (("stat", "OK"), ("stat", None), ("date", None), ("date", "20261022"),
+                           ("date", 20261027), ("date", "2026/10/27"), ("date", "20261327")):
+            payload = deepcopy(self.payload)
+            payload[key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.parse(payload)
+        for expected in (None, 20261027, "20261027", "2026-10-27T00:00:00", "2026-02-30", "2026-10-22"):
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                self.parse(expected=expected)
+
+    def test_table_dates_count_title_and_columns_must_prove_complete_mainboard_report(self):
+        for key, value in (("date", None), ("date", "115/10/22"), ("date", "2026/10/27"),
+                           ("title", "管理股票"), ("totalCount", None), ("totalCount", True),
+                           ("totalCount", "4"), ("totalCount", 3), ("totalCount", 5),
+                           ("fields", None), ("fields", ["代號", "名稱"]),
+                           ("fields", ["代號", "名稱", "成交股數", "成交股數"]),
+                           ("fields", ["代號", "名稱", "成交股數", None]),
+                           ("data", []), ("data", None)):
+            payload = deepcopy(self.payload)
+            payload["tables"][0][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.parse(payload)
+
+    def test_non_mapping_ambiguous_and_missing_stock_tables_are_rejected(self):
+        for payload in ([], True, "ok", 123):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                self.parse(payload)
+        stock = self.payload["tables"][0]
+        for tables in (None, [], [None], [self.payload["tables"][1]], [stock, stock]):
+            payload = deepcopy(self.payload)
+            payload["tables"] = tables
+            with self.subTest(tables=tables), self.assertRaises(ValueError):
+                self.parse(payload)
+
+    def test_bad_row_width_names_codes_and_duplicate_codes_are_rejected(self):
+        original = self.payload["tables"][0]["data"][0]
+        for row in (None, original[:-1], [*original, "extra"], [1234, *original[1:]],
+                    ["<6488>", *original[1:]], [original[0], "", *original[2:]]):
+            payload = deepcopy(self.payload)
+            payload["tables"][0]["data"][0] = row
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.parse(payload)
+        self.payload["tables"][0]["data"][1][0] = " 6488 "
+        with self.assertRaises(ValueError):
+            self.parse()
+
+    def test_invalid_volume_cannot_be_skipped_coerced_or_replaced_with_zero(self):
+        for volume in (None, "", "--", "NaN", "Infinity", float("nan"), float("inf"), True, False,
+                       -1, "-1", "+1", "1.5", 1.5, 1.0, "1e6", "01", "1,23", "1,000,", "1,,000"):
+            payload = deepcopy(self.payload)
+            payload["tables"][0]["data"][0][8] = volume
+            with self.subTest(volume=volume), self.assertRaises(ValueError):
+                self.parse(payload)
 
 
 class OfficialScanUniverseTests(unittest.TestCase):

@@ -114,3 +114,62 @@ def parse_twse_daily_universe(payload: Any, expected_date: str) -> list[dict[str
             "TradeVolume": _shares(row[indices["成交股數"]]), "Date": roc_date,
         })
     return result
+
+
+def parse_tpex_daily_universe(payload: Any, expected_date: str) -> list[dict[str, str]]:
+    """Validate a complete dated TPEx mainboard report before adapting its fields."""
+    if not isinstance(payload, Mapping) or payload.get("stat") != "ok":
+        raise ValueError("TPEX 全市場行情未確認成功")
+    try:
+        expected = date.fromisoformat(expected_date)
+    except (TypeError, ValueError):
+        raise ValueError("TPEX 預期行情日期必須為完整 ISO 日期") from None
+    if not isinstance(expected_date, str) or expected.isoformat() != expected_date:
+        raise ValueError("TPEX 預期行情日期必須為完整 ISO 日期")
+    raw = payload.get("date")
+    if not isinstance(raw, str) or re.fullmatch(r"[0-9]{8}", raw) is None:
+        raise ValueError("TPEX 回應缺少明確行情日期")
+    try:
+        observed = date(int(raw[:4]), int(raw[4:6]), int(raw[6:]))
+    except ValueError:
+        raise ValueError("TPEX 回應行情日期無效") from None
+    if observed != expected or not 1 <= observed.year - 1911 <= 999:
+        raise ValueError("TPEX 回應行情日期與預期不符")
+    roc_date = f"{observed.year - 1911:03d}{observed.month:02d}{observed.day:02d}"
+    tables = payload.get("tables")
+    if not isinstance(tables, list) or any(not isinstance(table, Mapping) for table in tables):
+        raise ValueError("TPEX 行情表格格式錯誤")
+    candidates = [table for table in tables if table.get("title") == "上櫃股票行情"]
+    if len(candidates) != 1:
+        raise ValueError("TPEX 股票行情表格缺失或不唯一")
+    selected = candidates[0]
+    if selected.get("date") != f"{roc_date[:3]}/{roc_date[3:5]}/{roc_date[5:]}":
+        raise ValueError("TPEX 股票表格日期與回應日期不一致")
+    fields = selected.get("fields")
+    required = ("代號", "名稱", "成交股數")
+    if (not isinstance(fields, list) or any(not isinstance(field, str) for field in fields)
+            or len(fields) != len(set(fields)) or not set(required).issubset(fields)):
+        raise ValueError("TPEX 股票行情欄位缺失或無效")
+    rows = selected.get("data")
+    count = selected.get("totalCount")
+    if (not isinstance(rows, list) or not rows or type(count) is not int or count != len(rows)):
+        raise ValueError("TPEX 股票行情資料為空或筆數不完整")
+    indices = {field: fields.index(field) for field in required}
+    result = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(fields):
+            raise ValueError("TPEX 股票行情列寬與欄位不符")
+        code, name = row[indices["代號"]], row[indices["名稱"]]
+        if (not isinstance(code, str) or not isinstance(name, str)
+                or re.fullmatch(r"[0-9A-Z]+", code.strip()) is None or not name.strip()):
+            raise ValueError("TPEX 股票代號或名稱缺失／格式錯誤")
+        code, name = code.strip(), name.strip()
+        if code in seen:
+            raise ValueError("TPEX 股票行情代號重複")
+        seen.add(code)
+        result.append({
+            "SecuritiesCompanyCode": code, "CompanyName": name,
+            "TradingShares": _shares(row[indices["成交股數"]]), "Date": roc_date,
+        })
+    return result

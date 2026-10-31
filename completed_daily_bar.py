@@ -22,6 +22,28 @@ ACTIONS = ("Dividends", "Stock Splits")
 COMPLETION_SOURCE = "Yahoo history(period=1d, auto_adjust=True)"
 
 
+def drop_verified_closed_placeholders(frame: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Remove unpriced zero/missing-volume rows only on verified closed sessions."""
+    columns = (*OHLC, "Volume")
+    if (not isinstance(frame, pd.DataFrame) or frame.empty
+            or not isinstance(frame.index, pd.DatetimeIndex)
+            or not set(columns).issubset(frame.columns)):
+        return frame
+    market_index = frame.index.tz_convert(TPE) if frame.index.tz is not None else frame.index
+    empty_rows = frame[list(OHLC)].isna().all(axis=1) & (frame["Volume"].isna() | frame["Volume"].eq(0))
+    remove = [
+        is_scheduled_session(stamp.date()) is False and bool(empty)
+        for stamp, empty in zip(market_index, empty_rows)
+    ]
+    if not any(remove):
+        return frame
+    result = frame.loc[[not value for value in remove]].copy(deep=True)
+    result.attrs["ignored_closed_session_dates"] = [
+        stamp.date().isoformat() for stamp, removed in zip(market_index, remove) if removed
+    ]
+    return result
+
+
 def _number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None

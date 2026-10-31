@@ -1,11 +1,19 @@
 import unittest
 from datetime import date, datetime
 
-from market_calendar import is_scheduled_session, next_scheduled_session
+from market_calendar import EMERGENCY_CLOSURE_SOURCES, is_scheduled_session, next_scheduled_session
 from top10_telegram import prediction_title
 
 
 class MarketCalendarTests(unittest.TestCase):
+    def test_verified_typhoon_closure_advances_prediction_to_reopening(self):
+        self.assertFalse(is_scheduled_session("2026-10-23"))
+        self.assertTrue(is_scheduled_session("2026-10-22"))
+        self.assertTrue(is_scheduled_session("2026-10-27"))
+        self.assertEqual(next_scheduled_session("2026-10-22"), date(2026, 10, 27))
+        self.assertEqual(prediction_title("2026-10-22"), "10/27股票預測")
+        self.assertTrue(EMERGENCY_CLOSURE_SOURCES["2026-10-23"].startswith("https://www.twse.com.tw/"))
+
     def test_mid_autumn_and_teachers_day_are_not_forecast_sessions(self):
         self.assertEqual(next_scheduled_session("2026-09-24"), date(2026, 9, 29))
         self.assertEqual(prediction_title("2026-09-24"), "9/29股票預測")
