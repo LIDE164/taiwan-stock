@@ -33,6 +33,7 @@ from chunked_firestore import (
     manifest_chunk_ids,
 )
 from completed_daily_bar import daily_bar_complete, drop_verified_closed_placeholders, merge_completed_daily_bar
+from official_scan_universe import _shares as _validated_universe_shares
 from official_scan_universe import parse_tpex_daily_universe, parse_twse_daily_universe
 from data_providers import fetch_financial_quality, fetch_institutional_rows, fetch_revenue_growth
 from entry_readiness import READY_STATUS, build_entry_readiness
@@ -338,18 +339,51 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
     INDUSTRY_CACHE = {}
     MARKET_SYMBOL_CACHE = {}
     UNIVERSE_SOURCE_COUNTS = {}
+    # A dated fallback is allowed only for an explicit, verified session.
+    # Never infer a date from the clock or an unavailable OpenAPI response.
+    if expected_date:
+        try:
+            valid_target = (isinstance(expected_date, str)
+                            and datetime.fromisoformat(expected_date).date().isoformat() == expected_date
+                            and is_scheduled_session(expected_date) is True)
+        except (TypeError, ValueError):
+            valid_target = False
+        if not valid_target:
+            raise RuntimeError("成交量宇宙預期日期不是已核實交易日，本次不取得行情")
+
+    def read_primary(url, code_field, volume_fields):
+        response = http_get(url, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        if (not isinstance(payload, list) or not payload
+                or any(not isinstance(row, Mapping) for row in payload)):
+            raise ValueError("成交量宇宙回應為空或格式錯誤")
+        volume_field = next((field for field in volume_fields if any(field in row for row in payload)), "")
+        if not volume_field or any(
+            not str(row.get(code_field) or "").strip() or volume_field not in row for row in payload
+        ):
+            raise ValueError("成交量宇宙缺少必要欄位")
+        _validate_universe_date(payload, code_field, expected_date)
+        if expected_date:
+            # Dated production scans must not silently discard malformed
+            # ordinary-stock volumes before reaching the official fallback.
+            for row in payload:
+                code = str(row.get(code_field) or "").strip()
+                if len(code) == 4 and code.isascii() and code.isdigit() and not code.startswith("0"):
+                    _validated_universe_shares(row[volume_field])
+        return payload
+
     logging.info("🔍 正在獲取上市與上櫃成交量排行...")
     try:
-        res = http_get("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", timeout=10)
-        res.raise_for_status()
-        twse_payload = res.json()
-        if not isinstance(twse_payload, list) or not twse_payload:
-            raise ValueError("上市行情回應為空或格式錯誤")
         try:
-            _validate_universe_date(twse_payload, "Code", expected_date)
-        except ValueError:
-            # The OpenAPI snapshot may roll over later than the dated official
-            # report. Use actual response date + fields, never retag old rows.
+            twse_payload = read_primary(
+                "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "Code", ("TradeVolume",))
+        except Exception:
+            if not expected_date:
+                raise
+            # Use the same exchange's dated report after transport, HTTP, JSON,
+            # schema or date failure; the strict parser still proves its date.
+            logging.warning("上市 OpenAPI 暫時無法取得或驗證，嘗試官方指定日報表。")
             dated_response = http_get(
                 "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
                 params={"date": expected_date.replace("-", ""), "type": "ALLBUT0999", "response": "json"},
@@ -358,7 +392,7 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
             dated_response.raise_for_status()
             twse_payload = parse_twse_daily_universe(dated_response.json(), expected_date)
             _validate_universe_date(twse_payload, "Code", expected_date)
-            logging.info("上市 OpenAPI 日期未更新，改用已核對 %s 的官方指定日成交量。", expected_date)
+            logging.info("上市改用已核對 %s 的官方指定日成交量。", expected_date)
         for item in twse_payload:
             code = str(item.get("Code") or "").strip()
             if code:
@@ -378,18 +412,18 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
             raise ValueError("上市行情沒有可用普通股")
         UNIVERSE_SOURCE_COUNTS["twse"] = int(len(df_twse))
         all_stocks.append(df_twse[['Code', 'TradeVolume', 'Symbol']])
-    except Exception as e:
-        logging.warning("上市成交量名單取得失敗: %s", e)
-        source_errors["twse"] = type(e).__name__
+    except Exception:
+        logging.warning("上市成交量名單取得或驗證失敗，未使用未核實資料。")
+        source_errors["twse"] = "unavailable"
     try:
-        res2 = http_get("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes", timeout=10)
-        res2.raise_for_status()
-        tpex_payload = res2.json()
-        if not isinstance(tpex_payload, list) or not tpex_payload:
-            raise ValueError("上櫃行情回應為空或格式錯誤")
         try:
-            _validate_universe_date(tpex_payload, "SecuritiesCompanyCode", expected_date)
-        except ValueError:
+            tpex_payload = read_primary(
+                "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes", "SecuritiesCompanyCode",
+                ("TradingShares", "TradingVolume"))
+        except Exception:
+            if not expected_date:
+                raise
+            logging.warning("上櫃 OpenAPI 暫時無法取得或驗證，嘗試官方指定日報表。")
             dated_response = http_get(
                 "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",
                 params={"date": expected_date.replace("-", "/"), "response": "json"},
@@ -398,7 +432,7 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
             dated_response.raise_for_status()
             tpex_payload = parse_tpex_daily_universe(dated_response.json(), expected_date)
             _validate_universe_date(tpex_payload, "SecuritiesCompanyCode", expected_date)
-            logging.info("上櫃 OpenAPI 日期未更新，改用已核對 %s 的官方指定日成交量。", expected_date)
+            logging.info("上櫃改用已核對 %s 的官方指定日成交量。", expected_date)
         for item in tpex_payload:
             code = str(item.get("SecuritiesCompanyCode") or "").strip()
             if code:
@@ -420,9 +454,9 @@ def fetch_top_stocks(limit=500, *, expected_date=""):
             raise ValueError("上櫃行情沒有可用普通股")
         UNIVERSE_SOURCE_COUNTS["tpex"] = int(len(df_tpex))
         all_stocks.append(df_tpex[['Code', 'TradeVolume', 'Symbol']])
-    except Exception as e:
-        logging.warning("上櫃成交量名單取得失敗: %s", e)
-        source_errors["tpex"] = type(e).__name__
+    except Exception:
+        logging.warning("上櫃成交量名單取得或驗證失敗，未使用未核實資料。")
+        source_errors["tpex"] = "unavailable"
 
     if source_errors or set(UNIVERSE_SOURCE_COUNTS) != {"twse", "tpex"}:
         missing = "、".join(sorted(source_errors or ({"twse", "tpex"} - set(UNIVERSE_SOURCE_COUNTS))))

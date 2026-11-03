@@ -1,0 +1,35 @@
+name: Preventive dependency and calendar checks
+
+on:
+  schedule:
+    # Taipei Monday-Friday 05:43; GitHub schedules can be delayed.
+    - cron: '43 21 * * 0-4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cold-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Cold install production and test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Verify dependency compatibility
+        run: python -m pip check
+      - name: Lint fatal errors
+        run: python -m ruff check . --select E9,F63,F7,F82
+      - name: Type-check read-only preventive checks
+        run: python -m mypy preventive_checks.py release_check.py
+      - name: Run complete offline regression tests
+        run: python -m unittest discover -s tests -v
+      - name: Check next 30 calendar dates including Taipei today
+        if: ${{ always() }}
+        run: python preventive_checks.py --days 30

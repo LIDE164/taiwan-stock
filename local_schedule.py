@@ -26,6 +26,7 @@ from uuid import uuid4
 from market_calendar import is_scheduled_session
 from local_credentials import load_local_credentials
 from local_diagnostics import ATTEMPT_ENV, PATH_ENV, read_failure, safe_failure
+from release_check import safe_revision, valid_sha
 from scan_schedule import TPE
 
 ROOT = Path(__file__).resolve().parent
@@ -215,6 +216,18 @@ def write_summary(result: dict[str, Any], root: Path = ROOT) -> None:
     failure = safe_failure(result.get("failure"))
     if failure is not None and result.get("exit_code") != 0:
         value["failure"] = failure
+    # This is the version observed before launching the job, not proof that
+    # an uncommitted working tree equals the cloud release or that delivery ran.
+    revision = result.get("revision")
+    if isinstance(revision, dict):
+        status = revision.get("status")
+        sha = valid_sha(revision.get("local_sha"))
+        dirty = revision.get("dirty")
+        if status in ("local_clean", "local_dirty") and sha and type(dirty) is bool:
+            value["revision"] = {"status": "local_dirty" if dirty else "local_clean",
+                                 "local_sha": sha, "dirty": dirty}
+        else:
+            value["revision"] = {"status": "local_unverified", "local_sha": None, "dirty": None}
     value["checked_at"] = datetime.now(TPE).isoformat()
     handler = RotatingFileHandler(directory / "local_schedule.jsonl", maxBytes=100_000,
                                   backupCount=3, encoding="utf-8")
@@ -235,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.run and not args.job:
         parser.error("--run requires --job")
+    revision = safe_revision() if args.run else None
     readiness = check_environment()
     if not args.run:
         print(json.dumps(readiness, ensure_ascii=False))
@@ -244,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                                   "failed_checks": [name for name, valid in readiness.get("checks", {}).items() if not valid]}
     else:
         result = run_job(args.job)
+    result["revision"] = revision
     write_summary(result)
     print(json.dumps(result, ensure_ascii=False))
     return int(result["exit_code"])
