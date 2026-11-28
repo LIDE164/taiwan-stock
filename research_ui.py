@@ -1,7 +1,9 @@
 """An opt-in Streamlit research page; never writes market or trading documents."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +11,8 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from app_security import resolve_stock_identifier
+from new_strategy_research import build_new_strategy_research
+from research_benchmark import ResearchBenchmarkError, load_research_benchmark
 from research_news import fetch_company_events
 from research_portfolio import analyze_portfolio, build_daily_checklist
 from research_technical import analyze_timeframes, run_research_backtest
@@ -66,6 +70,173 @@ def _chart(frame, as_of, weekly=False):
     st.plotly_chart(fig, width="stretch", key="research_weekly_chart" if weekly else "research_daily_chart")
 
 
+def _research_scan_records(records, analysis_date):
+    """Choose saved, same-date identifiers without interpreting trading eligibility."""
+    eligible = []
+    excluded = []
+    counts = {}
+    for row in records:
+        if not isinstance(row, dict):
+            excluded.append({"ticker": "", "reasons": ["保存記錄格式不完整"]})
+            continue
+        ticker = str(row.get("代號", ""))
+        if not ticker.isascii() or not ticker.isdigit() or len(ticker) != 4 or ticker.startswith("0"):
+            excluded.append({"ticker": "", "reasons": ["代號不屬於本研究支援的四碼普通股"]})
+            continue
+        if row.get("Data_Date") != analysis_date:
+            excluded.append({"ticker": ticker, "reasons": ["保存行情日期與分析日不一致"]})
+            continue
+        eligible.append(row)
+        counts[ticker] = counts.get(ticker, 0) + 1
+    selected = []
+    for row in eligible:
+        ticker = str(row["代號"])
+        if counts[ticker] > 1:
+            excluded.append({"ticker": ticker, "reasons": ["同分析日代號重複，未任選一筆作為可信快照"]})
+        else:
+            selected.append(row)
+    return selected, excluded
+
+
+def _research_return(value, suffix="%"):
+    try:
+        result = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return "資料不足"
+    return f"{result:+.2f}{suffix}" if math.isfinite(result) else "資料不足"
+
+
+def _render_new_strategy_research(*, scan_records, scan_date, scan_stale, load_history, outputs):
+    st.subheader("新制研究榜")
+    st.caption("獨立觀察候選的相對強弱與新舊制判定；研究入選不代表可執行，不覆寫正式榜單或績效。")
+    st.caption("所有股票（含上櫃）暫以加權指數 ^TWII 比較，尚非各自市場或產業基準。報酬為收盤價格變化，未計股息與交易成本。")
+    try:
+        analysis_date = date.fromisoformat(scan_date).isoformat()
+    except (ValueError, TypeError):
+        st.warning("保存掃描日期無法確認，暫不執行新制研究。")
+        return
+    now = datetime.now(TPE)
+    if scan_stale or analysis_date > now.date().isoformat() or (analysis_date == now.date().isoformat() and now.hour < 15):
+        st.warning("保存掃描資料尚未確認為完整盤後版本，暫不執行新制研究；原榜單仍保留。")
+        return
+    records = list(scan_records) if scan_records is not None else []
+    candidates, excluded = _research_scan_records(records, analysis_date)
+    st.caption(f"分析日 {analysis_date}｜保存 {len(records)} 筆；同日期有效且不重複的候選 {len(candidates)} 檔。只研究保存範圍，不是全市場掃描。")
+    if excluded:
+        with st.expander("保存範圍的日期、代號與重複資料檢查"):
+            st.dataframe(pd.DataFrame([{"代號": row["ticker"], "未研究原因": "；".join(row["reasons"])}
+                                       for row in excluded]), hide_index=True, width="stretch")
+    if not candidates:
+        st.info("沒有同分析日期的有效保存候選，無法產生本次研究榜。")
+        return
+    cap = min(len(candidates), 500)
+    research_limit = int(st.number_input("本次讀取行情上限（依保存順序）", min_value=1, max_value=cap,
+                                         value=min(cap, 50), step=1, key="new_strategy_history_limit"))
+    selected = candidates[:research_limit]
+    fingerprint = sha256(json.dumps(records, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    key = f"new_strategy:{analysis_date}:{fingerprint}:{research_limit}"
+    st.caption(f"本次範圍 {len(selected)}／{len(candidates)} 檔；按下按鈕才讀取個股與 ^TWII 日線，研究榜最多顯示 10 檔。未讀取 {len(candidates) - len(selected)} 檔不代表不合格。")
+    if st.button("產生新制研究榜", key="run_new_strategy_research"):
+        outputs.pop(key, None)
+        histories = {}
+        failures = {}
+        progress = st.progress(0.0, text="準備讀取保存候選的歷史行情…")
+        total = len(selected) + 1
+        benchmark_history = pd.DataFrame()
+        for index, ticker in enumerate([str(row["代號"]) for row in selected] + ["^TWII"]):
+            try:
+                frame = load_history(ticker)
+                if not isinstance(frame, pd.DataFrame) or frame.empty:
+                    failures[ticker] = "未取得日線行情"
+                elif ticker == "^TWII":
+                    benchmark_history = frame
+                else:
+                    histories[ticker] = frame
+            except Exception as exc:
+                # Provider exceptions can contain credential-bearing URLs.
+                failures[ticker] = f"行情讀取失敗（{type(exc).__name__}）"
+            progress.progress((index + 1) / total, text=f"已檢查 {index + 1}／{total} 個行情來源")
+        progress.progress(1.0, text="核對大盤收盤日期；僅缺收盤指數時讀取官方歷史備援…")
+        benchmark_provenance = {"source": "unavailable", "warnings": []}
+        try:
+            benchmark_history, benchmark_provenance = load_research_benchmark(benchmark_history, analysis_date)
+            failures.pop("^TWII", None)
+        except ResearchBenchmarkError as exc:
+            benchmark_history = pd.DataFrame()
+            failures["^TWII"] = str(exc)
+        except Exception:
+            benchmark_history = pd.DataFrame()
+            failures["^TWII"] = "大盤驗證或官方備援失敗，未採用未核實指數"
+        try:
+            report = build_new_strategy_research(
+                selected, analysis_date, histories=histories, benchmark_history=benchmark_history,
+                generated_at=datetime.now(TPE).isoformat(), limit=10,
+            )
+            report["ui_scope"] = {
+                "saved_record_count": len(records), "same_date_unique_count": len(candidates),
+                "requested_history_count": len(selected), "unexamined_count": len(candidates) - len(selected),
+                "selection_order": "saved_scan_order", "snapshot_fingerprint": fingerprint,
+            }
+            report["history_load_errors"] = failures
+            report["scope_excluded"] = excluded
+            report["benchmark_provenance"] = benchmark_provenance
+            outputs[key] = report
+        except Exception as exc:
+            st.error(f"本次研究未完成（{type(exc).__name__}），未保留部分研究結果，請確認保存資料與行情來源。")
+        finally:
+            progress.empty()
+    if key not in outputs:
+        return
+    report = outputs[key]
+    st.caption(f"分析日 {report.get('analysis_date', analysis_date)}｜產生時間 {report.get('generated_at') or '未提供'}｜research_only：{report.get('research_only')}")
+    st.info(report.get("notice") or "本榜僅供研究，未核准執行交易。")
+    for field in ("ranking_basis", "rule_comparison"):
+        if report.get("scope", {}).get(field):
+            st.caption(report["scope"][field])
+    for ticker, reason in report.get("history_load_errors", {}).items():
+        st.warning(f"{ticker}：{reason}；保留資料缺口，不補成 0。")
+    benchmark_provenance = report.get("benchmark_provenance", {})
+    if benchmark_provenance.get("source") == "TWSE_FMTQIK_verified_close_fallback":
+        st.caption("大盤備援來源：證交所 FMTQIK 官方歷史收盤指數；補齊日期："
+                   + "、".join(benchmark_provenance.get("filled_dates", [])))
+    for warning in benchmark_provenance.get("warnings", []):
+        st.warning(warning)
+    rows = report.get("rows", [])
+    if not rows:
+        st.info("本次範圍沒有符合研究條件且資料完整的候選；請參考下方未列入原因。")
+    else:
+        st.dataframe(pd.DataFrame([{
+            "代號": row["ticker"], "名稱": row.get("name", ""), "行情日": row.get("price_date"),
+            "收盤": shown(row.get("close")), "5日報酬": _research_return(row.get("return_5d_pct")),
+            "20日報酬": _research_return(row.get("return_20d_pct")),
+            "5日超額": _research_return(row.get("excess_return_5d_pct"), "個百分點"),
+            "20日超額": _research_return(row.get("excess_return_20d_pct"), "個百分點"),
+            "研究狀態": row.get("research_status", "資料不足"),
+            "新制判定": row.get("production_status", "資料不足"),
+            "舊制判定": row.get("legacy_status", "資料不足"),
+        } for row in rows]), hide_index=True, width="stretch")
+        for row in rows:
+            with st.expander(f"{row['ticker']} {row.get('name', '')}｜研究理由與限制"):
+                for reason in row.get("research_reasons", []):
+                    st.text(reason)
+                st.write("新制：", row.get("production_reason") or "資料不足")
+                st.write("舊制：", row.get("legacy_reason") or "資料不足")
+                for issue in row.get("comparison_issues", []):
+                    st.warning(issue)
+                st.caption("研究狀態不取代正式新舊制可執行判定；研究榜不新增勝率或分數。")
+    st.write("範圍與檢查統計", report.get("counts", {}))
+    rejected = report.get("rejected", [])
+    if rejected:
+        with st.expander("未列入原因／資料缺口", expanded=not rows):
+            st.dataframe(pd.DataFrame([{
+                "代號": row.get("ticker", ""), "名稱": row.get("name", ""),
+                "原因": "；".join(row.get("reasons", [])),
+            } for row in rejected]), hide_index=True, width="stretch")
+    with st.expander("本次研究範圍與完整紀錄"):
+        st.json(report)
+    _download(report, "new-strategy")
+
+
 def render_research_workspace(*, scan_records, scan_date, scan_stale, load_history, stock_names):
     st.title("🔬 交易研究工作台")
     st.info("獨立研究版：不更動每日榜單、績效圖、新舊制規則或 Telegram 排程；不自動下單。")
@@ -74,9 +245,12 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
         prompt = PROMPT_PATH.read_text(encoding="utf-8")
         st.markdown(prompt)
         st.download_button("下載完整提示詞", prompt, "trading-research-prompt.md", mime="text/markdown")
-    module = st.radio("研究模組", ["交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單"], horizontal=True)
+    module = st.radio("研究模組", ["新制研究榜", "交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單"], index=1, horizontal=True)
     outputs = st.session_state.setdefault("research_outputs", {})
-    if module == "交易候選":
+    if module == "新制研究榜":
+        _render_new_strategy_research(scan_records=scan_records, scan_date=scan_date, scan_stale=scan_stale,
+                                      load_history=load_history, outputs=outputs)
+    elif module == "交易候選":
         st.caption(f"依保存掃描資料研究：{scan_date or '日期未確認'}；最多 5 檔，僅現行新制合格候選。不是今天全市場即時掃描。")
         scope = st.text_input("限定股票／名稱／產業（空白代表本次掃描範圍）", key="research_scope")
         if not scan_date or scan_stale:
