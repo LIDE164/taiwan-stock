@@ -5,7 +5,10 @@ from unittest.mock import patch
 from legacy_entry_readiness import (
     LEGACY_RULE_COMMIT, LEGACY_RULE_DATE, build_legacy_entry_plan,
 )
-from ranking_comparison import build_comparison_rows, comparison_display_record, refresh_comparison_labels
+from ranking_comparison import (
+    build_comparison_rows, build_legacy_ranking_diagnostics,
+    comparison_display_record, refresh_comparison_labels,
+)
 
 
 class RankingComparisonTests(unittest.TestCase):
@@ -209,6 +212,100 @@ class RankingComparisonTests(unittest.TestCase):
         row.update(RSI=55, Entry_Status="等待觸發", Entry_Ready=False)
         refreshed = refresh_comparison_labels(row, intraday=True)
         self.assertEqual(refreshed["Execution_Versions"], ["legacy"])
+
+    def test_diagnostics_explain_low_scores_before_radar_filter(self):
+        records = [self.record("1111", Score=59, Data_Date="2026-11-27"),
+                   self.record("2222", Score=64, Data_Date="2026-11-27")]
+        report = build_legacy_ranking_diagnostics(records)
+        self.assertEqual(report["input_count"], 2)
+        self.assertEqual(report["candidate_count"], 2)
+        self.assertEqual(report["ready_count"], 0)
+        self.assertEqual([row["score"] for row in report["observations"]], [64, 59])
+        self.assertTrue(any("60" in reason for reason in report["reason_counts"]))
+        self.assertTrue(any("65" in reason for reason in report["reason_counts"]))
+        self.assertEqual(len(build_comparison_rows(records)), 0)
+
+    def test_diagnostics_preserve_missing_score_and_report_missing_or_invalid_dates(self):
+        records = [self.record("1111", Score=None), self.record("2222", Data_Date="2026-02-30"),
+                   self.record("3333", Data_Date="20261127")]
+        records[0].pop("Score")
+        report = build_legacy_ranking_diagnostics(records)
+        rows = {row["ticker"]: row for row in report["observations"]}
+        self.assertIsNone(rows["1111"]["score"])
+        self.assertIn("Score", rows["1111"]["legacy_reason"])
+        self.assertIsNone(rows["1111"]["price_date"])
+        self.assertIn("缺少保存資料日期", rows["1111"]["data_issues"][0])
+        self.assertEqual(rows["2222"]["price_date"], "2026-02-30")
+        self.assertIn("日期（Data_Date）無效", rows["2222"]["data_issues"][0])
+        self.assertTrue(rows["3333"]["data_issues"])
+        self.assertTrue(all(row["execution_approved"] is False for row in rows.values()))
+
+    def test_diagnostics_count_rule_matches_without_approving_or_mutating(self):
+        records = [self.record("1111", Data_Date="2026-11-27"),
+                   self.record("2222", Score=64, Data_Date="2026-11-27")]
+        original = deepcopy(records)
+        report = build_legacy_ranking_diagnostics(records)
+        self.assertEqual(report["ready_count"], 1)
+        self.assertTrue(report["diagnostic_only"])
+        self.assertFalse(report["execution_approved"])
+        self.assertNotIn("Entry_Ready", report["observations"][0])
+        self.assertFalse(report["observations"][0]["execution_approved"])
+        self.assertEqual(report["observations"][0]["legacy_status"], "現在可執行")
+        self.assertEqual(records, original)
+        self.assertEqual(report["observations"][0]["price_date"], "2026-11-27")
+
+    def test_diagnostics_duplicate_identity_is_order_independent_and_counted_once(self):
+        record = self.record("2330", Data_Date="2026-11-27")
+        reverse_keys = dict(reversed(list(record.items())))
+        other = self.record("1101", Data_Date="2026-11-27")
+        first = build_legacy_ranking_diagnostics([record, reverse_keys, other])
+        second = build_legacy_ranking_diagnostics([other, reverse_keys, record])
+        self.assertEqual(first, second)
+        self.assertEqual(first["input_count"], 3)
+        self.assertEqual(first["candidate_count"], 2)
+        self.assertEqual(first["duplicate_count"], 1)
+        self.assertEqual(first["ready_count"], 2)
+        self.assertEqual([row["ticker"] for row in first["observations"]], ["1101", "2330"])
+
+    def test_conflicting_duplicates_never_select_an_arbitrary_legacy_plan(self):
+        records = [self.record("2330", Score=90, Data_Date="2026-11-27"),
+                   self.record("2330", Score=50, Data_Date="2026-11-26")]
+        with patch("ranking_comparison.build_legacy_entry_plan", side_effect=AssertionError("ambiguous plan")):
+            first = build_legacy_ranking_diagnostics(records)
+            second = build_legacy_ranking_diagnostics(list(reversed(records)))
+        self.assertEqual(first, second)
+        self.assertEqual(first["ready_count"], 0)
+        self.assertEqual(first["candidate_count"], 1)
+        row = first["observations"][0]
+        self.assertFalse(row["rules_evaluated"])
+        self.assertIsNone(row["score"])
+        self.assertIsNone(row["price_date"])
+        self.assertEqual(row["legacy_status"], "資料待核對")
+        self.assertIn("不同保存資料", row["legacy_reason"])
+
+    def test_diagnostics_nonfinite_score_and_invalid_rows_do_not_disappear_silently(self):
+        report = build_legacy_ranking_diagnostics([
+            self.record("1111", Score=float("nan"), Data_Date="2026-11-27"),
+            self.record("<bad>"), None,
+        ])
+        self.assertEqual(report["input_count"], 3)
+        self.assertEqual(report["candidate_count"], 1)
+        self.assertEqual(report["invalid_count"], 2)
+        self.assertEqual(report["ready_count"], 0)
+        self.assertIn("Score", report["observations"][0]["legacy_reason"])
+        self.assertEqual(sum(report["reason_counts"].values()), 3)
+
+    def test_intraday_diagnostics_use_saved_legacy_plan_and_require_realtime_quote(self):
+        record = self.record(Data_Date="2026-11-27", Intraday_Quote_Status="realtime")
+        record["Legacy_Entry_Plan"] = build_legacy_entry_plan(record)
+        original = deepcopy(record)
+        with patch("entry_readiness.build_entry_readiness", side_effect=AssertionError("new rules invoked")):
+            report = build_legacy_ranking_diagnostics([record], intraday=True)
+        self.assertEqual(report["ready_count"], 1)
+        self.assertEqual(record, original)
+        stale = build_legacy_ranking_diagnostics([{**record, "Intraday_Quote_Status": "stale"}], intraday=True)
+        self.assertEqual(stale["ready_count"], 0)
+        self.assertIn("有效即時報價", stale["observations"][0]["legacy_reason"])
 
 
 if __name__ == "__main__":

@@ -8,7 +8,10 @@ always excluded from execution approval when it is legacy-only.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from collections import Counter
 from copy import deepcopy
+from datetime import date
+import json
 import math
 from typing import Any
 
@@ -35,6 +38,105 @@ def _positive_limit(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
     return value
+
+
+def _diagnostic_signature(value: Any) -> str:
+    """Compare saved JSON-like data, including NaN, without mutating it."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _diagnostic_date_issue(value: Any) -> str | None:
+    if value is None or str(value).strip() == "":
+        return "缺少保存資料日期（Data_Date），尚不能核對行情日期。"
+    try:
+        parsed = date.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return "保存資料日期（Data_Date）無效，尚不能核對行情日期。"
+    if parsed.isoformat() != str(value):
+        return "保存資料日期（Data_Date）無效，尚不能核對行情日期。"
+    return None
+
+
+def build_legacy_ranking_diagnostics(
+    records: Sequence[Mapping[str, Any]], intraday: bool = False,
+) -> dict[str, Any]:
+    """Explain frozen-rule outcomes for every saved candidate, without approval.
+
+    Call before the radar's score filter. ``ready_count`` reports only the
+    frozen rule result, not freshness, selection, or permission to trade.
+    Dates remain the saved dates; the caller separately checks snapshot age.
+    Conflicting duplicate rows are not arbitrarily selected for evaluation.
+    """
+    grouped: dict[str, dict[str, dict[str, Any]]] = {}
+    invalid_count = 0
+    valid_record_count = 0
+    reasons: Counter[str] = Counter()
+    for record in records:
+        if not isinstance(record, Mapping):
+            invalid_count += 1
+            reasons["保存候選不是有效資料列。"] += 1
+            continue
+        ticker = normalize_ticker(record.get("代號"))
+        if not ticker:
+            invalid_count += 1
+            reasons["保存候選代號缺失或無效。"] += 1
+            continue
+        row = deepcopy(dict(record))
+        row["代號"] = ticker
+        grouped.setdefault(ticker, {})[_diagnostic_signature(row)] = row
+        valid_record_count += 1
+
+    observations: list[dict[str, Any]] = []
+    ready_count = 0
+    for ticker, unique_rows in grouped.items():
+        rows = [unique_rows[key] for key in sorted(unique_rows)]
+        data_issues = sorted({issue for row in rows
+                              if (issue := _diagnostic_date_issue(row.get("Data_Date")))})
+        shared: dict[str, Any] = {}
+        for field in ("名稱", "Score", "Data_Date"):
+            values = {_diagnostic_signature(row.get(field)) for row in rows}
+            shared[field] = deepcopy(rows[0].get(field)) if len(values) == 1 else None
+        observation: dict[str, Any] = {
+            "ticker": ticker,
+            "name": shared["名稱"],
+            "score": shared["Score"],
+            "price_date": shared["Data_Date"],
+            "execution_approved": False,
+            "data_issues": data_issues,
+            "rules_evaluated": len(rows) == 1,
+        }
+        if len(rows) > 1:
+            observation["legacy_status"] = "資料待核對"
+            observation["legacy_reason"] = "同一代碼有不同保存資料，未判定舊制條件。"
+            reasons[str(observation["legacy_reason"])] += 1
+        else:
+            plan = build_legacy_entry_plan(rows[0], intraday=intraday)
+            observation["legacy_status"] = plan.get("Entry_Status")
+            observation["legacy_reason"] = plan.get("Entry_Reason")
+            rule_ready = plan.get("Entry_Status") == READY_STATUS and plan.get("Entry_Ready") is True
+            if rule_ready:
+                ready_count += 1
+            else:
+                reasons[str(plan.get("Entry_Reason") or "舊制未提供判定原因。")] += 1
+        reasons.update(data_issues)
+        observations.append(observation)
+
+    observations.sort(key=lambda row: (
+        -score if (score := _finite_number(row["score"])) is not None else math.inf,
+        row["ticker"],
+    ))
+    return {
+        "input_count": len(records),
+        "candidate_count": len(grouped),
+        "invalid_count": invalid_count,
+        "duplicate_count": valid_record_count - len(grouped),
+        "ready_count": ready_count,
+        "observations": observations,
+        "reason_counts": dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0]))),
+        "diagnostic_only": True,
+        "execution_approved": False,
+        "notice": "舊制規則比較使用目前保存的分數；條件符合數不代表即時可交易，亦非重建舊評分模型。",
+    }
 
 
 def build_comparison_rows(

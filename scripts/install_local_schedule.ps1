@@ -110,12 +110,12 @@ if ($PSCmdlet.ParameterSetName -eq 'Launch') {
 }
 
 $python = Resolve-PythonExecutable $PythonPath
+$pythonw = Get-AbsoluteFile (Join-Path (Split-Path -Parent $python) 'pythonw.exe')
+$background = Get-AbsoluteFile (Join-Path $repo 'local_background.py')
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $ownerSid = $identity.User.Value
 $ownerName = $identity.Name
 $ownership = 'TaiwanStock.LocalScheduler.v1|repository=' + $repo + '|user=' + $ownerSid
-$powershell = Get-AbsoluteFile (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
-$installer = Get-AbsoluteFile $PSCommandPath
 
 # This local preflight only validates runtime/configuration; it must never
 # import scanner, write Firebase, send Telegram, or print secret contents.
@@ -124,6 +124,10 @@ try {
     $null = & $python -X utf8 $runner --check
     if ($LASTEXITCODE -ne 0) {
         throw 'The read-only local_schedule.py --check failed. Fix its reported prerequisites before installing.'
+    }
+    $null = & $python -X utf8 $background --check --python $python --repository $repo
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The read-only windowless launcher check failed; no scheduled tasks were changed.'
     }
 } finally {
     Pop-Location
@@ -162,6 +166,7 @@ foreach ($definition in $definitions) {
         WeekdaysTaipei = ($definition.Times -join ', ')
         User = $ownerName
         Python = $python
+        BackgroundHost = $pythonw
         WorkingDirectory = $repo
         RequiresLoggedOnUser = $true
         CatchUpMissedTriggers = $false
@@ -174,10 +179,13 @@ if (-not $Install) {
 }
 
 foreach ($definition in $definitions) {
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ' +
-        (Quote-TaskArgument $installer) + ' -RunJob ' + $definition.Job + ' -PythonPath ' +
-        (Quote-TaskArgument $python) + ' -RepositoryPath ' + (Quote-TaskArgument $repo)
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $repo
+    # A GUI-subsystem host avoids creating the initial PowerShell console before
+    # it can process -WindowStyle Hidden. The wrapper starts that supervisor
+    # with CREATE_NO_WINDOW and preserves its timeout/exit-code behavior.
+    $arguments = '-X utf8 ' + (Quote-TaskArgument $background) + ' --run --job ' +
+        $definition.Job + ' --python ' + (Quote-TaskArgument $python) +
+        ' --repository ' + (Quote-TaskArgument $repo)
+    $action = New-ScheduledTaskAction -Execute $pythonw -Argument $arguments -WorkingDirectory $repo
     $triggers = @($definition.Times | ForEach-Object {
         New-ScheduledTaskTrigger -Weekly -WeeksInterval 1 -DaysOfWeek $weekdays -At $_
     })

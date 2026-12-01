@@ -20,6 +20,19 @@ def result(stdout=b"", returncode=0):
 
 
 class ReleaseCheckTests(unittest.TestCase):
+    def test_windows_git_is_windowless_and_posix_omits_windows_flags(self):
+        root = Path("workspace")
+        for platform in ("nt", "posix"):
+            with self.subTest(platform=platform), patch.object(release.os, "name", platform), \
+                    patch.object(release.subprocess, "run", return_value=result(SHA.encode())) as run:
+                output, reason = release._git(["rev-parse", "HEAD"], root)
+            self.assertEqual(output, SHA.encode())
+            self.assertIsNone(reason)
+            if platform == "nt":
+                self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
+            else:
+                self.assertNotIn("creationflags", run.call_args.kwargs)
+
     def test_sha_validator_accepts_only_complete_lowercase_ids(self):
         for value in (SHA, "b" * 64):
             self.assertEqual(release.valid_sha(value), value)

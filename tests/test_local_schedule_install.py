@@ -63,7 +63,12 @@ class LocalScheduleInstallTests(unittest.TestCase):
 
     def test_hidden_child_and_bounded_runtime_without_catchup_or_wake(self):
         self.assertIn("-WindowStyle Hidden -PassThru", self.source)
-        self.assertIn("-NoProfile -NonInteractive -WindowStyle Hidden", self.source)
+        self.assertIn("New-ScheduledTaskAction -Execute $pythonw", self.source)
+        self.assertNotIn("New-ScheduledTaskAction -Execute $powershell", self.source)
+        self.assertIn("Get-AbsoluteFile (Join-Path (Split-Path -Parent $python) 'pythonw.exe')", self.source)
+        self.assertIn("$background --check --python $python --repository $repo", self.source)
+        self.assertIn("(Quote-TaskArgument $background) + ' --run --job '", self.source)
+        self.assertIn("BackgroundHost = $pythonw", self.source)
         self.assertIn("{ 38 } else { 8 }", self.source)
         self.assertIn("/PID ([string]$child.Id) /T /F", self.source)
         self.assertIn("-MultipleInstances IgnoreNew", self.source)
@@ -90,7 +95,8 @@ class LocalScheduleInstallTests(unittest.TestCase):
                    "[ref]$parseTokens,[ref]$parseErrors); "
                    "if($parseErrors.Count){$parseErrors | ForEach-Object {$_.Message}; exit 1}; exit 0")
         result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
-                                capture_output=True, text=True, timeout=30, check=False)
+                                capture_output=True, text=True, timeout=30, check=False,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

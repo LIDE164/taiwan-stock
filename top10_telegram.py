@@ -19,7 +19,7 @@ from execution_costs import (
     calculate_max_odd_lot_position,
 )
 from market_calendar import next_scheduled_session
-from ranking_comparison import comparison_display_record
+from ranking_comparison import build_legacy_ranking_diagnostics, comparison_display_record
 from research_delivery import DeliveryRejected, DeliveryUncertain
 
 IMAGE_WIDTH = 1080
@@ -65,6 +65,19 @@ def prediction_title(analysis_date: Any) -> str:
     if prediction_date is None:
         return "下一交易日股票預測"
     return f"{prediction_date.month}/{prediction_date.day}股票預測"
+
+
+def legacy_empty_explanation(results: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Explain an empty comparison from saved inputs without filling the list."""
+    report = build_legacy_ranking_diagnostics(results)
+    lines = [f"保存候選 {report['candidate_count']} 檔｜舊制規則符合 {report['ready_count']} 檔"]
+    if not report["candidate_count"]:
+        lines.append("沒有可核對的保存候選；無法推論全市場皆不符合。")
+    elif report["ready_count"]:
+        lines.append("保存資料有符合舊制規則的候選，請核對本次選取結果。")
+    for reason, count in list(report["reason_counts"].items())[:3]:
+        lines.append(f"{count} 檔｜{_clean_text(reason)[:95]}")
+    return lines
 
 
 def _credibility(sample_count: int | None) -> tuple[str, str]:
@@ -869,6 +882,7 @@ def render_top10_image(results: Sequence[Mapping[str, Any]], trading_date: str) 
         draw.text((IMAGE_WIDTH // 2, 485), "今日沒有符合", font=_font(32, True), fill="#94A3B8", anchor="mm")
         draw.text((IMAGE_WIDTH // 2, 555), "新制完整進場條件的股票", font=_font(42, True), fill="#F8FAFC", anchor="mm")
         draw.text((IMAGE_WIDTH // 2, 645), "不會使用等待拉回、等待量能或條件不足的股票補滿 Top 10", font=_font(20), fill="#64748B", anchor="mm")
+        draw.text((IMAGE_WIDTH // 2, 710), "此圖僅新制；舊制請看另附的「股票預測」PNG", font=_font(24, True), fill="#FBBF24", anchor="mm")
     else:
         for index, row in enumerate(rows):
             top = start_y + index * (CARD_HEIGHT + CARD_GAP)
@@ -942,7 +956,7 @@ def render_executable_image(
     draw.rounded_rectangle((30, 26, IMAGE_WIDTH - 30, 145), radius=28, fill="#0F172A", outline="#1E293B", width=2)
     draw.text(
         (62, 48),
-        "NEW / LEGACY COMPARISON" if comparison_mode else "EXECUTABLE WATCHLIST",
+        "新舊制可執行榜 / NEW + LEGACY" if comparison_mode else "EXECUTABLE WATCHLIST",
         font=_font(18, True),
         fill="#F87171",
     )
@@ -967,21 +981,27 @@ def render_executable_image(
 
     if not rows:
         draw.rounded_rectangle((70, 245, IMAGE_WIDTH - 70, 950), radius=36, fill="#0F172A", outline="#1E293B", width=2)
-        draw.text((IMAGE_WIDTH // 2, 485), "今日沒有符合", font=_font(32, True), fill="#94A3B8", anchor="mm")
+        draw.text((IMAGE_WIDTH // 2, 345 if comparison_mode else 485), "本次沒有列入" if comparison_mode else "今日沒有符合", font=_font(32, True), fill="#94A3B8", anchor="mm")
         draw.text(
-            (IMAGE_WIDTH // 2, 555),
-            "新制或舊制可執行條件的股票" if comparison_mode else "「現在可執行」條件的股票",
+            (IMAGE_WIDTH // 2, 415 if comparison_mode else 555),
+            "新制／舊制可執行榜的股票" if comparison_mode else "「現在可執行」條件的股票",
             font=_font(36 if comparison_mode else 42, True),
             fill="#F8FAFC",
             anchor="mm",
         )
         draw.text(
-            (IMAGE_WIDTH // 2, 645),
+            (IMAGE_WIDTH // 2, 485 if comparison_mode else 645),
             "兩套規則皆不以條件不足標的補滿榜單" if comparison_mode else "系統不會把等待拉回、等待量能或條件不足的股票塞入名單",
             font=_font(20),
             fill="#64748B",
             anchor="mm",
         )
+        if comparison_mode:
+            for index, line in enumerate(legacy_empty_explanation(results)):
+                font = _font(24 if index == 0 else 21, index == 0)
+                draw.text((110, 565 + index * 49), _fit_text(draw, line, font, IMAGE_WIDTH - 220),
+                          font=font, fill="#FBBF24" if index == 0 else "#CBD5E1")
+            draw.text((110, 875), "舊制採 9/9 進場規則；分數沿用目前保存值。", font=_font(19), fill="#94A3B8")
     else:
         start_y = 168
         for index, row in enumerate(rows):
@@ -1499,12 +1519,14 @@ def send_executable_photo(
             f"聯集 {len(rows)} 檔｜新制 {new_count}、舊制 {legacy_count}、重合 {overlap_count}；"
             "舊制為 9/9 入場規則，僅供比較且不納入新制自動追蹤。"
         )
+        if not rows:
+            count_text += "\n" + "\n".join(legacy_empty_explanation(results))
     else:
         count_text = f"共 {len(rows)} 檔" if rows else "今日無符合標的"
     return _send_document_bytes(
         png,
         f"executable-{trading_date}.png",
-        f"{prediction_title(trading_date)}｜分析日 {trading_date}\n{count_text}；"
+        f"{prediction_title(trading_date)}｜{'新舊制可執行榜｜' if comparison_mode else ''}分析日 {trading_date}\n{count_text}；"
         "主欄為舊制技術回測勝率／樣本；新制全/訓/驗繼續獨立累積，不放寬風控。回測非獲利保證。"
         + (f"\n{_clean_text(publication_note)[:240]}" if publication_note else ""),
         bot_token,

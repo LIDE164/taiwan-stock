@@ -51,11 +51,15 @@ def _environment() -> dict[str, str]:
 
 
 def _git(arguments: list[str], root: Path, *, timeout: int = LOCAL_TIMEOUT) -> tuple[bytes | None, str | None]:
+    process_options: dict[str, Any] = {}
+    if os.name == "nt":
+        process_options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", *arguments], cwd=root,
             capture_output=True, shell=False, check=False, timeout=timeout,
             env=_environment(),
+            **process_options,
         )
     except FileNotFoundError:
         return None, "git_unavailable"
