@@ -93,6 +93,12 @@ class NewStrategyResearchTests(unittest.TestCase):
         row = report["rows"][0]
         self.assertEqual(row["research_status"], "既有新制符合（研究對照）")
         self.assertTrue(row["production_snapshot"]["Entry_Ready"])
+        self.assertIs(row["new_strategy_decision"]["rule_ready"], True)
+        self.assertIsNone(row["new_strategy_decision"]["official_selected"])
+        self.assertIs(row["new_strategy_decision"]["display_only"], True)
+        self.assertEqual(row["candidate_evidence"]["saved_score"], 70)
+        self.assertEqual(row["candidate_evidence"]["analysis_date"], DAY)
+        self.assertEqual(row["candidate_evidence"]["price_date"], DAY)
         self.assertFalse(row["execution_approved"])
         self.assertNotIn("Entry_Ready", row)
 

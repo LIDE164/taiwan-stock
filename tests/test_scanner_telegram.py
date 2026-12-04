@@ -94,7 +94,7 @@ class ScannerTelegramTests(unittest.TestCase):
         self.rows = [{
             "Rank": 1, "代號": "2330", "名稱": "台積電", "Score": 78,
             "收盤價": 1234, "漲跌幅": 1.2, "WinRate": 55, "Backtest_Samples": 40,
-            "Entry_Status": "現在可執行",
+            "Entry_Status": "現在可執行", "Entry_Ready": True,
         }]
 
     def test_mini_kbars_use_only_authentic_complete_ohlc(self):
@@ -131,6 +131,29 @@ class ScannerTelegramTests(unittest.TestCase):
         ]
         selected = scanner.select_executable_top10(rows)
         self.assertEqual([row["代號"] for row in selected], ["1111", "2222", "4444"])
+
+    def test_official_selection_requires_consistent_new_strategy_evidence(self):
+        base = dict(self.rows[0], Data_Date="2026-08-27", Price_Source="verified")
+        missing = {k: v for k, v in dict(base, 代號="1111").items() if k != "Entry_Ready"}
+        inputs = [
+            missing, dict(base, 代號="2222", Entry_Ready=False),
+            dict(base, 代號="3333", Entry_Ready=1),
+            dict(base, 代號="4444", Comparison_Display_Only=True),
+            dict(base, 代號="5555", Execution_Versions=["legacy"]),
+            dict(base, 代號="6666", research_only=True),
+            dict(base, 代號="7777"), dict(base, 代號="7777", Entry_Stop=1100),
+            base, dict(base),
+        ]
+        selected = scanner.select_executable_top10(inputs)
+        self.assertEqual([row["代號"] for row in selected], ["2330"])
+        self.assertEqual(selected[0]["new_strategy_decision"], {
+            "saved_status": "現在可執行", "rule_ready": True, "issue": None,
+            "official_selected": True, "display_only": False,
+        })
+        self.assertEqual(selected[0]["candidate_evidence"]["price_date"], "2026-08-27")
+        self.assertEqual(selected[0]["candidate_evidence"]["price_source"], "verified")
+        self.assertNotIn("new_strategy_decision", base)
+        self.assertNotIn("candidate_evidence", base)
 
     def test_same_ranking_is_sent_only_once(self):
         with (

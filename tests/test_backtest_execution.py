@@ -76,6 +76,51 @@ class BacktestExecutionTests(unittest.TestCase):
             "Confidence": 100,
         }
 
+    def test_paper_pullback_uses_frozen_limit_on_next_session_without_changing_default(self):
+        ts = pd.Timestamp("2026-07-06")
+        data = self._flat_bars(35)
+        data.index = pd.bdate_range(ts, periods=len(data))
+        data.loc[ts, ["Open", "High", "Low", "Close", "ATR"]] = [101, 103, 100, 102, 3]
+        t1 = pd.Timestamp("2026-07-07")
+        data.loc[t1, ["Open", "High", "Low", "Close"]] = [98.5, 105, 98, 103]
+        candidate = dict(
+            self._executable_signal(data.loc[:ts]),
+            **{"20MA": 98, "ATR": 3.0, "BB_UP": 120, "Entry_Pattern": "回測支撐型"},
+        )
+
+        def evaluate(frame, evidence=candidate, *, paper=True):
+            def signal(history, *_args, **_kwargs):
+                return (True, 75, evidence) if history.index[-1] == ts else (False, 0, {})
+            with patch("analysis_core.is_strategy_signal", side_effect=signal):
+                return calculate_historical_performance(frame, research_next_session_pullback=paper)
+
+        control = evaluate(data, paper=False)
+        self.assertEqual(control["trades"], [])
+        self.assertNotIn("paper_pullback_completed", control["diagnostics"])
+        report = evaluate(data)
+        self.assertEqual(report["diagnostics"]["paper_pullback_completed"], 1)
+        self.assertEqual(report["trades"][0]["entry_date"], t1)
+        self.assertEqual(report["trades"][0]["entry_price"], 98.5)
+        self.assertEqual(report["trades"][0]["fill_rule"], "OPEN_IN_ZONE")
+        self.assertEqual(report["trades"][0]["research_entry_variant"], "next_session_pullback")
+        self._assert_diagnostics_conserved(report)
+
+        touched = data.copy(deep=True)
+        touched.loc[t1, ["Open", "High", "Low", "Close"]] = [100, 103, 98, 100]
+        touched.loc[t1 + pd.Timedelta(days=1), ["Open", "High", "Low", "Close"]] = [101, 105, 100, 103]
+        limit_trade = evaluate(touched)["trades"][0]
+        self.assertEqual(limit_trade["entry_price"], 98.5)
+        self.assertEqual(limit_trade["fill_rule"], "PULLBACK_TOUCH")
+        for opening, low in ((97.5, 97), (100, 99)):
+            with self.subTest(opening=opening, low=low):
+                changed = data.copy(deep=True)
+                changed.loc[t1, ["Open", "Low"]] = [opening, low]
+                self.assertEqual(evaluate(changed)["trades"], [])
+        # The next stored bar might follow a halt or have missing data.
+        self.assertEqual(evaluate(data.drop(t1))["trades"], [])
+        self.assertEqual(evaluate(data, dict(candidate, Volume_Confirmed=False))["trades"], [])
+        self.assertEqual(evaluate(data, dict(candidate, Critical_Data_Ready=False))["trades"], [])
+
     def test_trailing_stop_raised_by_high_applies_from_next_bar(self):
         bars = pd.DataFrame([
             {"Open": 100, "High": 110, "Low": 99, "Close": 108},

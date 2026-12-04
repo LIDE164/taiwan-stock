@@ -56,6 +56,17 @@ class ResearchUITests(unittest.TestCase):
         self.assertEqual(len(app.dataframe), 1)
         self.assertTrue(any("樣本不足" in caption.value for caption in app.caption))
 
+    def test_paper_pullback_displays_same_window_baseline_and_funnel(self):
+        app = self.app("策略回測")
+        app.selectbox[0].set_value("next_session_pullback").run()
+        with patch("requests.sessions.Session.request", side_effect=AssertionError("unexpected request")):
+            self.button(app, "執行研究").click().run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(len(app.dataframe), 2)
+        self.assertEqual(app.dataframe[0].value["階段"].tolist()[-1], "有效完成")
+        self.assertEqual(set(app.dataframe[1].value["版本"]), {"現行新制", "紙上候選"})
+        self.assertTrue(any("不是正式入榜" in message.value for message in app.info))
+
     def test_portfolio_inputs_and_read_only_result_render(self):
         app = self.app("投資組合風險")
         app.text_area[0].set_value("2330,50,半導體").run()

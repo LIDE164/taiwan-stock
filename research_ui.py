@@ -12,10 +12,11 @@ import streamlit as st
 
 from app_security import resolve_stock_identifier
 from new_strategy_research import build_new_strategy_research
+from new_strategy_watch import build_new_strategy_watch
 from research_benchmark import ResearchBenchmarkError, load_research_benchmark
 from research_news import fetch_company_events
 from research_portfolio import analyze_portfolio, build_daily_checklist
-from research_technical import analyze_timeframes, run_research_backtest
+from research_technical import STRATEGY_LABELS, analyze_timeframes, run_research_backtest
 from research_workspace import build_research_ideas, parse_holdings
 
 TPE = timezone(timedelta(hours=8))
@@ -245,11 +246,32 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
         prompt = PROMPT_PATH.read_text(encoding="utf-8")
         st.markdown(prompt)
         st.download_button("下載完整提示詞", prompt, "trading-research-prompt.md", mime="text/markdown")
-    module = st.radio("研究模組", ["新制研究榜", "交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單"], index=1, horizontal=True)
+    module = st.radio("研究模組", ["新制研究榜", "交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單", "新制條件候選"], index=1, horizontal=True)
     outputs = st.session_state.setdefault("research_outputs", {})
     if module == "新制研究榜":
         _render_new_strategy_research(scan_records=scan_records, scan_date=scan_date, scan_stale=scan_stale,
                                       load_history=load_history, outputs=outputs)
+    elif module == "新制條件候選":
+        st.info("只供盤前觀察。候選不等同正式入榜，不顯示建議股數、不下單，也不進績效。")
+        if not scan_date or scan_stale:
+            st.warning("缺少已核實的完整盤後快照，不拿舊名單當成今天的候選。")
+            return
+        watch = build_new_strategy_watch(scan_records, scan_date)
+        st.caption(f"分析日 {scan_date}｜觀察交易日 {watch['valid_on'] or '未核實'}｜"
+                   f"保存候選 {watch['saved_candidates']} 檔，符合觀察條件 {watch['candidate_count']} 檔，最多顯示 10 檔。")
+        if watch["rows"]:
+            st.dataframe(pd.DataFrame([{
+                "股票": f"{row['ticker']} {row['name']}", "分數": row["score"], "觀察狀態": row["stage"],
+                "觀察區間": f"{row['zone_low']:g}–{row['zone_high']:g}",
+                "訓練樣本": row["training_samples"], "驗證樣本": row["validation_samples"],
+                "原判定理由": row["saved_reason"],
+            } for row in watch["rows"]]), hide_index=True, width="stretch")
+            st.caption("只用原區間觀察，隔日若開低跌破下緣就取消；未觸及不追價，下一個交易日結束後失效。")
+        else:
+            st.info("沒有符合觀察條件的候選，不降分或拿舊制補榜。")
+        with st.expander("未列入原因"):
+            st.write(watch["excluded"])
+        _download(watch, "new-strategy-conditional-watch")
     elif module == "交易候選":
         st.caption(f"依保存掃描資料研究：{scan_date or '日期未確認'}；最多 5 檔，僅現行新制合格候選。不是今天全市場即時掃描。")
         scope = st.text_input("限定股票／名稱／產業（空白代表本次掃描範圍）", key="research_scope")
@@ -286,8 +308,8 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
         as_of = _dates(scan_date)
         strategy, lookback = "existing", 380
         if module == "策略回測":
-            strategy = st.selectbox("策略（獨立研究，不覆寫原模型）", ["existing", "ma_cross", "rsi_rebound"],
-                                    format_func=lambda s: {"existing": "現有模型", "ma_cross": "均線交叉研究基準", "rsi_rebound": "RSI 反彈研究基準（不是背離）"}[s])
+            strategy = st.selectbox("策略（獨立研究，不覆寫原模型）", list(STRATEGY_LABELS),
+                                    format_func=STRATEGY_LABELS.__getitem__)
             lookback = int(st.number_input("回看交易日數", min_value=90, max_value=500, value=380, step=10))
             st.caption("自訂策略限台股成本口徑；指數本身不能直接交易，不用台股稅費假裝指數實盤回測。")
         key = f"{module}:{ticker}:{as_of}:{strategy}:{lookback}"
@@ -323,14 +345,32 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
                         st.text(text)
             else:
                 summaries = []
-                for group, title in (("overall", "全部已結束"), ("training", "前段研究"), ("validation", "後段驗證")):
-                    values = report.get("metrics", {}).get(group, {})
-                    summaries.append({"分組": title, "樣本數": values.get("samples", 0),
-                                      "勝率": shown(values.get("win_rate_pct"), "%"),
-                                      "勝率區間": str(values.get("confidence_interval_pct") or "資料不足"),
-                                      "獲利因子": shown(values.get("profit_factor")),
-                                      "僅平倉序列回撤%": shown(values.get("max_drawdown_closed_trade_pct")),
-                                      "平均淨報酬%": shown(values.get("avg_return_pct"))})
+                comparison_metrics = report.get("baseline_metrics")
+                sources = [("紙上候選", report.get("metrics", {}))]
+                if comparison_metrics is not None:
+                    sources.insert(0, ("現行新制", comparison_metrics))
+                    st.info("只供紙上對照，不是正式入榜。兩組使用同一行情區間。")
+                    st.caption(f"隔日回測掛單分支完成 {report['diagnostics'].get('paper_pullback_completed', 0)} 筆。")
+                    stages = (("evaluated", "評估訊號"), ("signal_pass", "分數達標"),
+                              ("plan_ready", "進場計畫通過"), ("filled", "估計成交"),
+                              ("completed", "有效完成"))
+                    st.dataframe(pd.DataFrame([
+                        {"階段": title, "現行新制": report["baseline_diagnostics"].get(stage),
+                         "紙上候選": report["diagnostics"].get(stage)}
+                        for stage, title in stages
+                    ]), hide_index=True, width="stretch")
+                for label, groups in sources:
+                    for group, title in (("overall", "全部已結束"), ("training", "前段研究"), ("validation", "後段驗證")):
+                        values = groups.get(group, {})
+                        summaries.append({
+                            **({"版本": label} if comparison_metrics is not None else {}),
+                            "分組": title, "樣本數": values.get("samples", 0),
+                            "勝率": shown(values.get("win_rate_pct"), "%"),
+                            "勝率區間": str(values.get("confidence_interval_pct") or "資料不足"),
+                            "獲利因子": shown(values.get("profit_factor")),
+                            "僅平倉序列回撤%": shown(values.get("max_drawdown_closed_trade_pct")),
+                            "平均淨報酬%": shown(values.get("avg_return_pct")),
+                        })
                 st.dataframe(pd.DataFrame(summaries), hide_index=True, width="stretch")
                 st.caption("樣本不足 30 時摘要不顯示精確勝率；區間仍非未來保證。最大回撤僅平倉序列，非逐日市值資金曲線。")
                 for text in report.get("assumptions", []):

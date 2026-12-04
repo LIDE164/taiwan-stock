@@ -23,6 +23,7 @@ from execution_costs import (
 
 STRATEGY_LABELS = {
     "existing": "現行可執行策略（唯讀重算）",
+    "next_session_pullback": "新制隔日回測掛單（紙上對照）",
     "ma_cross": "20MA 向上穿越 60MA（研究基準）",
     "rsi_rebound": "RSI14 向上穿越 30（反彈，不是背離）",
 }
@@ -260,10 +261,16 @@ def _custom_trades(observed: pd.DataFrame, strategy: str, lookback: int) -> tupl
     return trades, diagnostics
 
 
-def _existing_trades(observed: pd.DataFrame, lookback: int) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+def _existing_trades(
+    observed: pd.DataFrame, lookback: int, *, paper_pullback: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     from analysis_core import apply_technical_indicators, calculate_historical_performance
 
-    result = calculate_historical_performance(apply_technical_indicators(observed), lookback_days=lookback)
+    prepared = apply_technical_indicators(observed)
+    result = (
+        calculate_historical_performance(prepared, lookback_days=lookback, research_next_session_pullback=True)
+        if paper_pullback else calculate_historical_performance(prepared, lookback_days=lookback)
+    )
     trades = []
     for original in result.get("trades", []):
         trade = dict(original)
@@ -285,14 +292,16 @@ def run_research_backtest(frame: pd.DataFrame, strategy: str, as_of: Any, lookba
     """Return completed non-overlapping technical trades, without cloud writes."""
     try:
         if strategy not in STRATEGY_LABELS:
-            raise ValueError("僅支援 existing、ma_cross、rsi_rebound；RSI 反彈不等同背離")
+            raise ValueError("不支援這個研究策略；請選擇介面列出的策略")
         if isinstance(lookback, bool) or not isinstance(lookback, int) or not 30 <= lookback <= 2500:
             raise ValueError("研究期間須為 30～2500 個交易日")
         observed, cutoff = _observations(frame, as_of)
         if len(observed) < 61:
             raise ValueError("至少需要 61 個已完成交易日，保留均線暖機資料")
-        if strategy == "existing":
-            trades, diagnostics, scope = _existing_trades(observed, lookback)
+        if strategy in {"existing", "next_session_pullback"}:
+            trades, diagnostics, scope = _existing_trades(
+                observed, lookback, paper_pullback=strategy == "next_session_pullback",
+            )
             assumptions = [scope, "既有交易價格保存至小數兩位；淨損益與獲利因子按保存成交價格及相同成本重新核對，可能有尾差"]
         else:
             trades, diagnostics = _custom_trades(observed, strategy, lookback)
@@ -300,7 +309,27 @@ def run_research_backtest(frame: pd.DataFrame, strategy: str, as_of: Any, lookba
         validation_count = min(max(0, len(trades) - 1), math.ceil(len(trades) * 0.3)) if len(trades) >= 2 else 0
         training = trades[:-validation_count] if validation_count else trades
         validation = trades[-validation_count:] if validation_count else []
+        comparison = {}
+        if strategy == "next_session_pullback":
+            baseline_trades, baseline_diagnostics, _ = _existing_trades(observed, lookback)
+            baseline_validation_count = min(max(0, len(baseline_trades) - 1),
+                                            math.ceil(len(baseline_trades) * 0.3))
+            comparison = {
+                "baseline_metrics": {
+                    "overall": _summary(baseline_trades),
+                    "training": _summary(baseline_trades[:-baseline_validation_count] if baseline_validation_count else baseline_trades),
+                    "validation": _summary(baseline_trades[-baseline_validation_count:] if baseline_validation_count else []),
+                },
+                "baseline_diagnostics": baseline_diagnostics,
+                "research_only": True, "execution_approved": False,
+            }
+            assumptions[0:1] = [
+                "紙上對照：保留現行訊號，另外測試僅因收盤高於 20MA 回測區而等待的候選。",
+                "隔日開盤在原區間則用開盤價；高於區間先掛原上緣限價，須有日 K 觸價才估計成交；低開跌破區間則取消。沿用前日量能，不用隔日全日量批准訂單。",
+                "兩版用同一行情與期間；若新增交易占用持倉，後續原訊號也可能跳過，不能假設總樣本一定增加。",
+            ]
         return {
+            **comparison,
             "status": "ok", "strategy": strategy, "strategy_label": STRATEGY_LABELS[strategy],
             "as_of": str(cutoff.date()), "data_date": str(observed.index[-1].date()),
             "window_start": str(observed.index[max(0, len(observed) - lookback)].date()), "window_end": str(observed.index[-1].date()),
