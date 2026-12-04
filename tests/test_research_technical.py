@@ -172,6 +172,22 @@ class ResearchBacktestTests(unittest.TestCase):
         self.assertEqual(run_research_backtest(data.head(50), "existing", data.index[-1])["status"], "unavailable")
 
     @patch("analysis_core.calculate_historical_performance")
+    def test_new_paper_variant_keeps_a_same_window_unmodified_baseline(self, calculate):
+        data = candles(90)
+        calculate.return_value = {"trades": [], "diagnostics": {}}
+        report = run_research_backtest(data, "next_session_pullback", data.index[69], lookback=60)
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue(report["research_only"])
+        self.assertFalse(report["execution_approved"])
+        self.assertEqual(report["metrics"], report["baseline_metrics"])
+        self.assertEqual(calculate.call_args_list[0].kwargs,
+                         {"lookback_days": 60, "research_next_session_pullback": True})
+        self.assertEqual(calculate.call_args_list[1].kwargs, {"lookback_days": 60})
+        self.assertEqual(calculate.call_args_list[0].args[0].index[-1], data.index[69])
+        pd.testing.assert_frame_equal(calculate.call_args_list[0].args[0],
+                                      calculate.call_args_list[1].args[0])
+
+    @patch("analysis_core.calculate_historical_performance")
     def test_existing_strategy_uses_production_core_with_cutoff_no_current_fund(self, calculate):
         data = candles(90)
         calculate.return_value = {"trades": [{"signal_date": data.index[60], "entry_date": data.index[61], "holding_days": 2, "entry_price": 100, "exit_price": 101, "execution_exit_price": 101, "shares": 100, "return_pct": 0.5, "exit_reason": "停利"}], "diagnostics": {"completed": 1}, "backtest_scope": "test-only fixture"}

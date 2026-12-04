@@ -674,6 +674,47 @@ def _bars_observable_after_fill(
     return adjusted
 
 
+def _paper_pullback_next_session(
+    signal_data: dict[str, Any],
+    plan: dict[str, Any],
+    entry_row: pd.Series,
+    *,
+    signal_date: Any,
+    max_loss_per_trade: float,
+    cost_model: TaiwanStockCostModel,
+) -> bool:
+    """Validate a next-session limit order against a prior, otherwise valid pullback plan."""
+    from entry_readiness import (
+        READY_STATUS, WAIT_ABOVE_PULLBACK_REASON, WAIT_PULLBACK_STATUS, build_entry_readiness,
+    )
+    from market_calendar import next_scheduled_session
+
+    if (
+        plan.get("Entry_Status") != WAIT_PULLBACK_STATUS
+        or plan.get("Entry_Plan_Type") != "pullback"
+        or plan.get("Entry_Reason") != WAIT_ABOVE_PULLBACK_REASON
+    ):
+        return False
+    expected = next_scheduled_session(str(signal_date)[:10])
+    if expected is None or str(entry_row.name)[:10] != expected.isoformat():
+        return False
+    opening = strict_float(entry_row.get("Open"))
+    low = strict_float(plan.get("Entry_Low"))
+    high = strict_float(plan.get("Entry_High"))
+    if opening is None or low is None or high is None or not 0 < low <= high or opening < low:
+        return False
+    # At the open, assess the worse of the prices we could actually pay:
+    # the opening print if inside the zone, otherwise the frozen limit. Do
+    # not use today's low or volume to approve the order. The shared fill
+    # resolver later judges whether the already-approved order could fill.
+    entry = build_entry_readiness(
+        {**signal_data, "收盤價": min(opening, high)},
+        intraday=True, baseline_plan=plan,
+        max_loss_per_trade=max_loss_per_trade, cost_model=cost_model,
+    )
+    return entry.get("Entry_Status") == READY_STATUS and entry.get("Entry_Ready") is True
+
+
 def calculate_historical_performance(
     df_slice: pd.DataFrame,
     target_mult: float = 1.5,
@@ -695,6 +736,7 @@ def calculate_historical_performance(
     enable_trailing: bool = False,
     filter_low_conf: bool = False,
     filter_high_conflict: bool = False,
+    research_next_session_pullback: bool = False,
 ) -> Dict[str, Any]:
     # Every evaluated signal reaches one terminal bucket. These counts explain
     # sparse samples without relaxing any of the execution requirements.
@@ -726,6 +768,10 @@ def calculate_historical_performance(
         "training": 0,
         "validation": 0,
     }
+
+    if research_next_session_pullback:
+        diagnostics["paper_pullback_plan_accepted"] = 0
+        diagnostics["paper_pullback_completed"] = 0
 
     def reject(stage: str, reason: str) -> None:
         diagnostics[f"{stage}_rejected"] += 1
@@ -911,13 +957,24 @@ def calculate_historical_performance(
             statuses = diagnostics["plan_rejected_statuses"]
             statuses["invalid_plan_input"] = statuses.get("invalid_plan_input", 0) + 1
             continue
-        if entry_plan.get("Entry_Status") != READY_STATUS:
+        paper_pullback = (
+            research_next_session_pullback
+            and entry_plan.get("Entry_Status") != READY_STATUS
+            and _paper_pullback_next_session(
+                signal_data, entry_plan, df_slice.iloc[actual_idx + 1],
+                signal_date=df_slice.index[actual_idx],
+                max_loss_per_trade=max_loss_per_trade, cost_model=cost_model,
+            )
+        )
+        if entry_plan.get("Entry_Status") != READY_STATUS and not paper_pullback:
             reject("plan", str(entry_plan.get("Entry_Reason") or "unspecified"))
             status = str(entry_plan.get("Entry_Status") or "unspecified")
             statuses = diagnostics["plan_rejected_statuses"]
             statuses[status] = statuses.get(status, 0) + 1
             continue
         diagnostics["plan_ready"] += 1
+        if paper_pullback:
+            diagnostics["paper_pullback_plan_accepted"] += 1
 
         entry_idx = actual_idx + 1
         entry_row = df_slice.iloc[entry_idx]
@@ -1032,6 +1089,9 @@ def calculate_historical_performance(
         result["effective_net_reward_risk"] = round(effective_net_reward_risk, 2)
         result["shares"] = trade_shares
         result["planned_net_risk"] = round(risk_estimate.estimated_net_loss, 2)
+        if paper_pullback:
+            result["research_entry_variant"] = "next_session_pullback"
+            diagnostics["paper_pullback_completed"] += 1
         trades.append(result)
         diagnostics["completed"] += 1
         buy_dates.append(df_slice.index[entry_idx])
