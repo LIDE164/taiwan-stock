@@ -34,6 +34,7 @@ MIN_VALIDATION_WILSON_LOW = 30.0
 READY_STATUS = "現在可執行"
 WAIT_VOLUME_STATUS = "等待量能確認"
 WAIT_PULLBACK_STATUS = "等待拉回"
+WAIT_ABOVE_PULLBACK_REASON = "價格仍高於 20MA 回測區，不追價。"
 WAIT_TRIGGER_STATUS = "等待觸發"
 INSUFFICIENT_STATUS = "條件不足"
 LEGACY_STATUS = "待新掃描"
@@ -585,7 +586,7 @@ def build_entry_readiness(
         level_kwargs["net_rrr"] = actual_net_rrr
         return _result(READY_STATUS, "ready", build_entry_summary(record), **level_kwargs)
     if close > level_values[1]:
-        return _result(WAIT_PULLBACK_STATUS, "wait", "價格仍高於 20MA 回測區，不追價。", **level_kwargs)
+        return _result(WAIT_PULLBACK_STATUS, "wait", WAIT_ABOVE_PULLBACK_REASON, **level_kwargs)
     return _result(WAIT_TRIGGER_STATUS, "wait", "價格尚未站回 20MA 觀察區。", **level_kwargs)
 
 

@@ -12,6 +12,7 @@ import streamlit as st
 
 from app_security import resolve_stock_identifier
 from new_strategy_research import build_new_strategy_research
+from new_strategy_watch import build_new_strategy_watch
 from research_benchmark import ResearchBenchmarkError, load_research_benchmark
 from research_news import fetch_company_events
 from research_portfolio import analyze_portfolio, build_daily_checklist
@@ -245,11 +246,32 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
         prompt = PROMPT_PATH.read_text(encoding="utf-8")
         st.markdown(prompt)
         st.download_button("下載完整提示詞", prompt, "trading-research-prompt.md", mime="text/markdown")
-    module = st.radio("研究模組", ["新制研究榜", "交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單"], index=1, horizontal=True)
+    module = st.radio("研究模組", ["新制研究榜", "交易候選", "日週線技術", "公告與事件", "策略回測", "投資組合風險", "每日交易清單", "新制條件候選"], index=1, horizontal=True)
     outputs = st.session_state.setdefault("research_outputs", {})
     if module == "新制研究榜":
         _render_new_strategy_research(scan_records=scan_records, scan_date=scan_date, scan_stale=scan_stale,
                                       load_history=load_history, outputs=outputs)
+    elif module == "新制條件候選":
+        st.info("只供盤前觀察。候選不等同正式入榜，不顯示建議股數、不下單，也不進績效。")
+        if not scan_date or scan_stale:
+            st.warning("缺少已核實的完整盤後快照，不拿舊名單當成今天的候選。")
+            return
+        watch = build_new_strategy_watch(scan_records, scan_date)
+        st.caption(f"分析日 {scan_date}｜觀察交易日 {watch['valid_on'] or '未核實'}｜"
+                   f"保存候選 {watch['saved_candidates']} 檔，符合觀察條件 {watch['candidate_count']} 檔，最多顯示 10 檔。")
+        if watch["rows"]:
+            st.dataframe(pd.DataFrame([{
+                "股票": f"{row['ticker']} {row['name']}", "分數": row["score"], "觀察狀態": row["stage"],
+                "觀察區間": f"{row['zone_low']:g}–{row['zone_high']:g}",
+                "訓練樣本": row["training_samples"], "驗證樣本": row["validation_samples"],
+                "原判定理由": row["saved_reason"],
+            } for row in watch["rows"]]), hide_index=True, width="stretch")
+            st.caption("只用原區間觀察，隔日若開低跌破下緣就取消；未觸及不追價，下一個交易日結束後失效。")
+        else:
+            st.info("沒有符合觀察條件的候選，不降分或拿舊制補榜。")
+        with st.expander("未列入原因"):
+            st.write(watch["excluded"])
+        _download(watch, "new-strategy-conditional-watch")
     elif module == "交易候選":
         st.caption(f"依保存掃描資料研究：{scan_date or '日期未確認'}；最多 5 檔，僅現行新制合格候選。不是今天全市場即時掃描。")
         scope = st.text_input("限定股票／名稱／產業（空白代表本次掃描範圍）", key="research_scope")
