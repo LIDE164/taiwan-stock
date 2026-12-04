@@ -18,12 +18,10 @@ import pandas as pd
 
 from app_security import normalize_ticker
 from completed_daily_bar import daily_bar_complete, drop_verified_closed_placeholders
-from entry_readiness import (
-    INSUFFICIENT_STATUS, LEGACY_STATUS, READY_STATUS, WAIT_PULLBACK_STATUS,
-    WAIT_TRIGGER_STATUS, WAIT_VOLUME_STATUS,
-)
+from entry_readiness import READY_STATUS, WAIT_TRIGGER_STATUS
 from legacy_entry_readiness import build_legacy_entry_plan
 from market_calendar import CALENDAR_LIMITATION, is_scheduled_session
+from new_strategy_contract import candidate_evidence, new_strategy_decision
 
 
 SCHEMA = "new_strategy_research_v1"
@@ -35,10 +33,6 @@ NOTICE = (
     "獨立研究名單，不是買進建議或正式可執行許可；不更動舊制、原榜單、部位、"
     "每檔 5,000 元風險設定或通知。價格及超額報酬不是勝率；不因入選而解除正式風控。"
 )
-_PRODUCTION_STATUSES = {
-    INSUFFICIENT_STATUS, LEGACY_STATUS, READY_STATUS, WAIT_PULLBACK_STATUS,
-    WAIT_TRIGGER_STATUS, WAIT_VOLUME_STATUS,
-}
 _PRODUCTION_FIELDS = {
     "Score", "Data_Date", "Price_Source", "Price_Completed_Bar_Date", "收盤價", "漲跌幅",
     "Market_Regime", "Market_Return", "Critical_Data_Ready", "Critical_Data_Issues",
@@ -238,13 +232,10 @@ def build_new_strategy_research(
         except (TypeError, ValueError, OverflowError):
             legacy = {"Entry_Status": "待核實舊制", "Entry_Ready": False,
                       "Entry_Reason": "來源舊制判定資料無法核實，不以研究資料替代"}
-        production_status = str(record.get("Entry_Status") or "未保存正式判定")
-        production_known = (
-            production_status in _PRODUCTION_STATUSES
-            and type(record.get("Entry_Ready")) is bool
-            and record.get("Entry_Ready") == (production_status == READY_STATUS)
-        )
-        production_ready = production_known and record.get("Entry_Ready") is True
+        decision = new_strategy_decision(record, for_display=True)
+        production_status = decision["saved_status"] or "未保存正式判定"
+        production_known = decision["rule_ready"] is not None
+        production_ready = decision["rule_ready"] is True
         legacy_ready = legacy.get("Entry_Status") == READY_STATUS and legacy.get("Entry_Ready") is True
         reasons: list[str] = []
         contra = [days for days in (5, 20) if market_returns[days] < 0 < returns[days] and excess[days] > 0]
@@ -274,6 +265,8 @@ def build_new_strategy_research(
         candidates.append({
             "ticker": ticker, "name": name, "price_date": analysis_date, "close": close,
             "research_only": True, "execution_approved": False,
+            "candidate_evidence": candidate_evidence(record, analysis_date=analysis_date, generated_at=stamp),
+            "new_strategy_decision": decision,
             "research_status": status, "research_reasons": reasons,
             **{f"return_{days}d_pct": returns[days] for days in (5, 20)},
             **{f"benchmark_return_{days}d_pct": market_returns[days] for days in (5, 20)},

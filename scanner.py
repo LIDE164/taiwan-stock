@@ -36,7 +36,8 @@ from completed_daily_bar import daily_bar_complete, drop_verified_closed_placeho
 from official_scan_universe import _shares as _validated_universe_shares
 from official_scan_universe import parse_tpex_daily_universe, parse_twse_daily_universe
 from data_providers import fetch_financial_quality, fetch_institutional_rows, fetch_revenue_growth
-from entry_readiness import READY_STATUS, build_entry_readiness
+from entry_readiness import build_entry_readiness
+from new_strategy_contract import candidate_evidence, new_strategy_decision
 from legacy_entry_readiness import build_legacy_entry_plan
 from ranking_comparison import build_comparison_rows
 from research_delivery import report_fingerprint
@@ -1099,12 +1100,25 @@ def _top10_notification_fingerprint(top10_results, trading_date):
 
 def select_executable_top10(scan_results):
     """Select up to ten executable names with a bounded industry concentration."""
+    # Only this production selector assigns official membership. The legacy
+    # comparison continues to receive the original scan rows.
     selected: list[dict[str, Any]] = []
     industry_counts: dict[str, int] = {}
+    by_ticker: dict[str, Mapping[str, Any]] = {}
+    conflicts: set[str] = set()
     for record in scan_results:
         if not isinstance(record, Mapping):
             continue
-        if str(record.get("Entry_Status") or "").strip() != READY_STATUS:
+        ticker = normalize_ticker(record.get("代號"))
+        if not ticker:
+            continue
+        if ticker not in by_ticker:
+            by_ticker[ticker] = record
+        elif record != by_ticker[ticker]:
+            conflicts.add(ticker)
+    for ticker, record in by_ticker.items():
+        decision = new_strategy_decision(record)
+        if ticker in conflicts or decision["rule_ready"] is not True:
             continue
         row = dict(record)
         industry = str(row.get("產業") or "").strip()
@@ -1116,6 +1130,10 @@ def select_executable_top10(scan_results):
         if original_rank is not None:
             row["Overall_Rank"] = original_rank
         row["Rank"] = len(selected) + 1
+        decision["official_selected"] = True
+        # The scanner's analysis day is the date of the verified source bar.
+        row["candidate_evidence"] = candidate_evidence(row, analysis_date=row.get("Data_Date"))
+        row["new_strategy_decision"] = decision
         selected.append(row)
         if len(selected) == 10:
             break
