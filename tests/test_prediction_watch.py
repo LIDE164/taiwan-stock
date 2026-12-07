@@ -101,6 +101,67 @@ class MarketIndexMessagesTests(unittest.TestCase):
         self.assertEqual((rows, quotes, benchmark), original)
 
 
+class LegacyPriceNoticeTests(unittest.TestCase):
+    def legacy(self, **changes):
+        return row(Legacy_Notice_Zone={"Entry_Low": 100, "Entry_High": 105}, **changes)
+
+    def test_gap_down_is_not_erased_by_a_reclaim(self):
+        text = messages([self.legacy()], {"2330": quote(open=98, price=102)})[0]
+        self.assertIn("開盤 98 低於下緣；原開盤計畫跳過，拉回也需重判", text)
+        self.assertNotIn("現價 102 低於", text)
+
+    def test_inside_open_can_break_the_zone_and_exact_edges_are_not_alerts(self):
+        for opening, price, expected in ((100, 99, "現價 99 低於下緣"),
+                                          (105, 106, "現價 106 高於上緣"),
+                                          (100, 105, None), (105, 100, None)):
+            with self.subTest(opening=opening, price=price):
+                text = messages([self.legacy()], {"2330": quote(open=opening, price=price)})[0]
+                if expected:
+                    self.assertIn(expected, text)
+                    self.assertIn("舊制價位提醒（原區間 100–105）", text)
+                else:
+                    self.assertNotIn("舊制價位提醒", text)
+
+    def test_above_range_opening_is_flagged_in_the_open_slot(self):
+        feed = quote(open=106, price=101, observed_at="2026-10-05T09:05:00+08:00")
+        text = messages([self.legacy()], {"2330": feed}, now=now("09:06:00"), slot="0900")[0]
+        self.assertIn("開盤 106 高於上緣；不追價", text)
+
+    def test_no_alert_with_previous_hour_stale_future_or_missing_quotes(self):
+        for feed in (quote(price=98, observed_at="2026-10-05T09:59:00+08:00"),
+                     quote(price=98, observed_at="2026-10-05T09:01:00+08:00"),
+                     quote(price=98, observed_at="2026-10-05T10:06:00+08:00"),
+                     quote(price=98, date="2026-10-02"), quote(price=None)):
+            with self.subTest(feed=feed):
+                self.assertNotIn("舊制價位提醒", messages([self.legacy()], {"2330": feed})[0])
+
+    def test_december_seventh_replay_separates_gap_from_intraday_break(self):
+        # December 4 frozen legacy ranges and the December 7 opening prints;
+        # December 7 one-minute bars sampled before the actual slot.
+        saved = {"8358": (309, 324, 309, 292.5, "09:04:59"),
+                 "4931": (154.5, 161, 149, 144.5, "09:04:59"),
+                 "3443": (6435, 6735, 6355, 6335, "09:04:59"),
+                 "1476": (372.5, 382, 377, 372, "09:03:59")}
+        for ticker, (low, high, opening, price, stamp) in saved.items():
+            with self.subTest(ticker=ticker):
+                stock = row(ticker, Data_Date="2026-12-04", Execution_Versions=["legacy"],
+                            Legacy_Notice_Zone={"Entry_Low": low, "Entry_High": high})
+                feed = quote(date="2026-12-07", observed_at=f"2026-12-07T{stamp}+08:00", open=opening, price=price)
+                text = messages([stock], {ticker: feed}, analysis_date="2026-12-04", trading_date="2026-12-07",
+                                slot="0900", now=now("09:05:00", "2026-12-07"))[0]
+                self.assertIn("不視為有效進場", text)
+                self.assertEqual("原開盤計畫跳過" in text, ticker in {"4931", "3443"})
+
+    def test_no_alert_at_close_with_invalid_zone_or_new_only(self):
+        close = quote(price=98, final=True, observed_at="2026-10-05T13:30:00+08:00")
+        self.assertNotIn("舊制價位提醒", messages([self.legacy()], {"2330": close},
+                                                 now=now("13:40:00"), slot="close")[0])
+        feed = {"2330": quote(open=98, price=97)}
+        for item in (row(), self.legacy(Execution_Versions=["new"]),
+                     row(Legacy_Notice_Zone={"Entry_Low": 105, "Entry_High": 100})):
+            self.assertNotIn("舊制價位提醒", messages([item], feed)[0])
+
+
 class PredictionSlotTests(unittest.TestCase):
     def test_slot_boundaries_do_not_backfill_previous_hour(self):
         expected = {
