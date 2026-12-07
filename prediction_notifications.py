@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 from importlib import import_module
 import json
@@ -247,6 +247,19 @@ def main():
         # A public-data/client exception must not expose credentials or URLs.
         logging.error("預測名單行情通知失敗（%s）；不自動強制重送", type(exc).__name__)
         raise SystemExit(1) from None
+    if args.send and now.hour in range(9, 14) and (now.hour != 9 or now.minute >= 30):
+        try:
+            from legacy_extension_notices import send_legacy_extension
+            current = datetime.now(TPE)
+            if notification_slot(current) not in (None, "close") and current.time() < time(13, 30):
+                frozen = load_watchlist(scanner.db, current, load_manifest=scanner._load_daily_scan_doc,
+                                        load_lock=load_lock, persist=False)
+                result["legacy_extension"] = send_legacy_extension(
+                    db=scanner.db, watchlist=frozen, send_text=sender, clock=lambda: datetime.now(TPE)
+                )
+        except Exception as exc:
+            logging.warning("舊制延伸通知未完成（%s）；原行情通知不受影響", type(exc).__name__)
+            result["legacy_extension"] = {"status": "unverified_or_delivery_failed"}
     print(json.dumps(result, ensure_ascii=False, default=str))
     if args.send and result["status"] == "slot_expired":
         raise SystemExit(1)

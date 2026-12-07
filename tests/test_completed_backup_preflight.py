@@ -25,7 +25,8 @@ def local(value):
 class CompletedBackupPreflightTests(unittest.TestCase):
     def database(self, day="2026-10-06", *, missing_receipt=None, uncertain=False):
         database = _Database()
-        rows = [{"代號": "2330", "Data_Date": day}, {"代號": "2317", "Data_Date": day}]
+        rows = [{"代號": "2330", "Data_Date": day, "Entry_Status": scanner.READY_STATUS},
+                {"代號": "2317", "Data_Date": day}]
         manifest = {"scan_date": day, "data": deepcopy(rows), "content_hash": scanner._records_content_hash(rows)}
         database.collection("market_data").document("daily_scan").set(manifest)
         database.collection("system_locks").document("daily_scan").set({

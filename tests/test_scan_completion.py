@@ -74,6 +74,18 @@ class ScanCompletionTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertFalse(complete_daily_receipts(missing, DAY))
 
+    def test_missing_official_top10_is_allowed_only_when_verified_empty(self):
+        missing = receipts()
+        missing.pop("daily_top10")
+        self.assertFalse(complete_daily_receipts(missing, DAY))
+        self.assertTrue(complete_daily_receipts(missing, DAY, official_top10_is_empty=True))
+        for existing in ({}, None, {"date": DAY, "status": "uncertain"},
+                         {"date": DAY, "status": "pending", "in_flight": "1"}):
+            self.assertFalse(complete_daily_receipts(
+                {**missing, "daily_top10": existing}, DAY, official_top10_is_empty=True))
+        missing.pop("daily_executable")
+        self.assertFalse(complete_daily_receipts(missing, DAY, official_top10_is_empty=True))
+
     def test_photo_sent_flag_without_positive_integer_id_is_not_delivery(self):
         for kind in ("daily_top10", "daily_executable"):
             for value in (None, False, True, 0, -1, "1", 1.5):
@@ -152,6 +164,22 @@ class LateBackupIntegrationTests(unittest.TestCase):
         for collection in database.collections.values():
             for document in collection.documents.values():
                 document.set.assert_not_called()
+
+    def test_empty_official_top10_waives_only_an_absent_image_receipt(self):
+        state = receipts()
+        state.pop("daily_top10")
+        for official_rows, receipt in (([], None), ([ROWS[0]], None),
+                                       ([], {"date": DAY, "status": "uncertain", "in_flight": "1"})):
+            with self.subTest(official_rows=official_rows, receipt=receipt):
+                existing = {**state, **({"daily_top10": receipt} if receipt is not None else {})}
+                with (
+                    patch.object(scanner, "db", self.database(existing)),
+                    patch.object(scanner, "_load_daily_scan_doc", return_value={"scan_date": DAY, "data": ROWS}),
+                    patch.object(scanner, "select_executable_top10", return_value=official_rows) as select,
+                ):
+                    self.assertEqual(scanner._completed_late_backup_rows(NOW),
+                                     ROWS if not official_rows and receipt is None else None)
+                select.assert_called_once_with(ROWS)
 
     def test_one_missing_receipt_still_fails_without_write_or_resend(self):
         incomplete = receipts()

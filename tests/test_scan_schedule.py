@@ -385,6 +385,12 @@ class ScannerScheduleIntegrationTests(unittest.TestCase):
             self.assertEqual(performance[0]["ranking_status"], "ok")
             self.assertEqual(performance[0]["generated_at"], local(moment).isoformat())
             direct_writes = database.collection.return_value.document.return_value.set.call_args_list
+            official = [call.args[0] for call in direct_writes
+                        if call.args[0].get("ranking_type") == "executable"]
+            self.assertEqual(len(official), 1)
+            self.assertEqual(official[0]["scan_date"], analysis_day)
+            self.assertEqual(official[0]["ranking_count"], 0)
+            self.assertEqual(official[0]["data"], [])
             completed = [call.args[0] for call in direct_writes if call.args[0].get("status") == "completed"]
             self.assertEqual(len(completed), 1)
             self.assertEqual(completed[0]["trading_date"], analysis_day)
@@ -409,7 +415,7 @@ class ScannerScheduleIntegrationTests(unittest.TestCase):
             self.assertEqual(manifest["data_as_of_date"], "2026-10-05")
             self.assertTrue(manifest["delayed_recovery"])
 
-    def test_both_prediction_senders_pass_verified_recovery_note_even_when_new_top10_empty(self):
+    def test_prediction_senders_pass_verified_recovery_note_including_empty_combined(self):
         from tests.test_scanner_telegram import _Database, _image_sender, _transactional
 
         rows = [{"代號": "2330", "Data_Date": "2026-10-05", "Scan_Delayed_Recovery": True,
@@ -418,7 +424,7 @@ class ScannerScheduleIntegrationTests(unittest.TestCase):
             patch("firebase_admin.firestore.transactional", _transactional),
             patch.object(scanner, "db", _Database()),
             patch.object(scanner, "datetime") as clock,
-            patch.object(scanner, "select_executable_top10", return_value=[]),
+            patch.object(scanner, "select_executable_top10", return_value=rows),
             patch.object(scanner, "build_comparison_rows", return_value=[]),
             patch.object(scanner, "_telegram_credentials", return_value=("test-token", "test-chat")),
             patch.object(scanner, "send_top10_photo", side_effect=_image_sender(1)) as top10,

@@ -68,9 +68,14 @@ def complete_performance_receipt(value: Any, day: str) -> bool:
     return (_sent(value, day) and _all_parts(value.get("sent_pages"), value.get("page_count")))
 
 
-def complete_daily_receipts(receipts: Mapping[str, Any], day: str, *, performance_is_empty: bool = False) -> bool:
-    """Require actual positive Telegram receipts, not a successful job marker."""
+def complete_daily_receipts(
+    receipts: Mapping[str, Any], day: str, *, performance_is_empty: bool = False,
+    official_top10_is_empty: bool = False,
+) -> bool:
+    """Require positive receipts except for a verified and intentionally silent report."""
     for kind in ("daily_top10", "daily_executable"):
+        if kind == "daily_top10" and official_top10_is_empty is True and kind not in receipts:
+            continue
         value = receipts.get(kind)
         if not isinstance(value, Mapping) or not _sent(value, day) or not _message_id(value.get("message_id")):
             return False
