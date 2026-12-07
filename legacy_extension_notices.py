@@ -6,12 +6,14 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
 from urllib.parse import quote
+from typing import Any
 import hashlib
 
 import requests
 
 from app_security import normalize_ticker
 from legacy_extension import FIVE, TPE, evaluate_legacy_extension, _number
+from legacy_extension_audit import audit_row, persist_extension_audit
 from prediction_watch import notification_slot
 from research_delivery import DeliveryRejected, FirestoreReportStore, deliver_report
 
@@ -148,9 +150,15 @@ def load_extension_evidence(rows, now):
     return taiex, prev1, otc, prev2, {t: value for t, (_, value) in opening.items()}, bars
 
 
-def evaluate_extension_watchlist(rows, now, evidence):
+def evaluate_extension_watchlist(rows, now, evidence, *, audit_rows=None):
     taiex, prev1, otc, prev2, opening, stocks = evidence
+    def record(ticker, reason, verdict=None, first=None):
+        if audit_rows is not None:
+            audit_rows.append(audit_row(ticker, reason, verdict=verdict, first_confirmation=first))
+
     if not taiex or not otc or not prev1 or not prev2:
+        for row in rows:
+            record(normalize_ticker(row.get("代號")), "benchmark_unverified")
         return [], {"benchmark_unverified": len(rows)}
     diagnostics: dict[str, int] = defaultdict(int)
     approved = []
@@ -159,21 +167,52 @@ def evaluate_extension_watchlist(rows, now, evidence):
         bars = stocks.get(ticker) or []
         if not bars:
             diagnostics["stock_bars_unverified"] += 1
+            record(ticker, "stock_bars_unverified")
             continue
         cutoff = min(dataset[-1]["timestamp"] + FIVE for dataset in (taiex, otc, bars))
         if now - cutoff > MAX_DELAY or cutoff > now or bars[-1]["timestamp"] + FIVE != cutoff:
             diagnostics["stale_bars"] += 1
+            record(ticker, "stale_bars")
             continue
         verdict = evaluate_legacy_extension(row, bars, taiex, otc, now=cutoff,
                                             stock_open=opening.get(ticker), taiex_previous_close=prev1,
                                             otc_previous_close=prev2)
         diagnostics[verdict["reason"]] += 1
+        first = None
+        if audit_rows is not None and verdict["passed"]:
+            point = cutoff.astimezone(TPE).replace(hour=9, minute=30)
+            while point <= cutoff:
+                candidate = evaluate_legacy_extension(row, bars, taiex, otc, now=point,
+                                                       stock_open=opening.get(ticker), taiex_previous_close=prev1,
+                                                       otc_previous_close=prev2)
+                if candidate["passed"]:
+                    first = point
+                    break
+                point += FIVE
+        record(ticker, verdict["reason"], verdict, first)
         if verdict["passed"]:
             name = (" ".join(str(row.get("名稱") or "").split())[:28])
             zone = row["Legacy_Notice_Zone"]
             approved.append((ticker, name, verdict["price"], verdict["observed_at"],
                              _number(zone["Entry_Low"]), _number(zone["Entry_High"])))
     return approved, dict(diagnostics)
+
+
+def _audit_market(evidence, now):
+    """Record date-aligned index changes even when an earlier stock gate blocks."""
+    taiex, prev1, otc, prev2, _, _ = evidence
+    if not taiex or not otc:
+        return {}
+    cutoff = min(taiex[-1]["timestamp"], otc[-1]["timestamp"]) + FIVE
+    if cutoff.astimezone(TPE).date() != now.date() or cutoff > now or now - cutoff > MAX_DELAY:
+        return {}
+    market: dict[str, str | float] = {"bar_at": cutoff.astimezone(TPE).isoformat()}
+    for key, bars, previous in (("taiex_return_pct", taiex, prev1), ("otc_return_pct", otc, prev2)):
+        close = next((_number(row["close"]) for row in reversed(bars) if row["timestamp"] + FIVE == cutoff), None)
+        prior = _number(previous)
+        if close is not None and prior is not None:
+            market[key] = round((close / prior - 1) * 100, 4)
+    return market
 
 
 def send_legacy_extension(*, db, watchlist, send_text, clock, evidence_loader=load_extension_evidence):
@@ -186,10 +225,32 @@ def send_legacy_extension(*, db, watchlist, send_text, clock, evidence_loader=lo
         return {"status": "snapshot_mismatch"}
     rows = [row for row in watchlist["rows"] if "legacy" in (row.get("Execution_Versions") or ())
             and isinstance(row.get("Legacy_Notice_Zone"), Mapping)]
+    observations: list[dict[str, Any]] = []
+    accepted_at = None
+    receipt_matches_current = False
+    market: dict[str, str | float] = {}
+
+    def finish(status, reasons=None):
+        persist_extension_audit(db, day=day, slot=slot, analysis_day=watchlist["analysis_date"],
+                                checked_at=now, outcome=status, rows=observations, warnings=reasons,
+                                accepted_at=accepted_at, receipt_matches_current=receipt_matches_current, market=market)
+
     if not rows:
+        finish("empty_legacy_snapshot")
         return {"status": "empty_legacy_snapshot"}
-    approved, reasons = evaluate_extension_watchlist(rows, now, evidence_loader(rows, now))
+    try:
+        evidence = evidence_loader(rows, now)
+        approved, reasons = evaluate_extension_watchlist(rows, now, evidence, audit_rows=observations)
+    except Exception:
+        observations[:] = [audit_row(normalize_ticker(row.get("代號")), "evidence_request_failed") for row in rows]
+        finish("evidence_request_failed")
+        raise
+    try:
+        market = _audit_market(evidence, now)
+    except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+        pass  # Diagnostics must never change the result of the existing gates.
     if not approved:
+        finish("no_verified_match", reasons)
         return {"status": "no_verified_match", "reasons": reasons}
 
     text = f"舊制延伸名單｜{day} {slot[:2]} 時更新\n來源：{watchlist['analysis_date']} 舊制觀察區；三關通過\n"
@@ -199,16 +260,27 @@ def send_legacy_extension(*, db, watchlist, send_text, clock, evidence_loader=lo
     text += "\n\n當時段觀察用，不是成交或進場保證。原舊制與正式新制名單不變。"
 
     def active_send(message):
+        nonlocal accepted_at, receipt_matches_current
         current = clock().astimezone(TPE)
         if (current.date().isoformat() != day or notification_slot(current) != slot
                 or current.time() >= time(13, 30)
                 or any(current - datetime.fromisoformat(item[3]) > MAX_DELAY for item in approved)):
             raise DeliveryRejected("延伸觀察時段已過，不寄送")
-        return send_text(message)
+        message_id = send_text(message)
+        if isinstance(message_id, int) and not isinstance(message_id, bool) and message_id > 0:
+            accepted_at = clock().astimezone(TPE)
+            receipt_matches_current = message == text
+        return message_id
 
     store = FirestoreReportStore(db, f"{day}_{slot}", namespace="legacy_extension_prices",
                                  format_version="legacy_extension_v1", lease_minutes=12)
     fingerprint = hashlib.sha256(f"legacy_extension_v1|{day}|{slot}".encode()).hexdigest()
-    sent = deliver_report(store, [], day, build_messages=lambda: ([text], {"slot": slot, "count": len(approved)}),
-                          send_text=active_send, fingerprint=fingerprint)
-    return {"status": "sent" if sent else "already_sent_or_busy", "count": len(approved)}
+    try:
+        sent = deliver_report(store, [], day, build_messages=lambda: ([text], {"slot": slot, "count": len(approved)}),
+                              send_text=active_send, fingerprint=fingerprint)
+    except Exception:
+        finish("delivery_failed_or_uncertain", reasons)
+        raise
+    outcome = "sent" if sent else "already_sent_or_busy"
+    finish(outcome, reasons)
+    return {"status": outcome, "count": len(approved)}
