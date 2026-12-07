@@ -44,12 +44,15 @@ class ExtensionDispatchTests(unittest.TestCase):
                           "Legacy_Notice_Zone": {"Entry_Low": 100, "Entry_High": 105}}]}
 
     @patch("legacy_extension_notices.evaluate_extension_watchlist", return_value=([], {"gap_below_zone": 1}))
-    def test_empty_does_not_write_or_send(self, _evaluate):
+    def test_empty_only_writes_audit_and_does_not_send(self, _evaluate):
         db, sender = Mock(), Mock()
         result = send_legacy_extension(db=db, watchlist=self.watch(), send_text=sender,
                                        clock=lambda: NOW, evidence_loader=Mock(return_value=None))
         self.assertEqual(result["status"], "no_verified_match")
-        self.assertEqual(db.mock_calls, [])
+        db.collection.assert_called_once_with("legacy_extension_audit")
+        payload = db.collection.return_value.document.return_value.set.call_args.args[0]
+        self.assertEqual(payload["outcome"], "no_verified_match")
+        self.assertIsNone(payload["telegram_accepted_at"])
         sender.assert_not_called()
 
     def test_confirmed_batch_uses_separate_store_and_message(self):
@@ -62,12 +65,35 @@ class ExtensionDispatchTests(unittest.TestCase):
                 kw["send_text"](messages[0])
                 return True
             deliver.side_effect = emulate
-            sender = Mock()
-            result = send_legacy_extension(db=Mock(), watchlist=self.watch(), send_text=sender,
+            sender, db = Mock(return_value=867), Mock()
+            result = send_legacy_extension(db=db, watchlist=self.watch(), send_text=sender,
                                            clock=lambda: NOW, evidence_loader=Mock(return_value=None))
         self.assertEqual(result, {"status": "sent", "count": 1})
         self.assertEqual(store.call_args.kwargs["namespace"], "legacy_extension_prices")
         self.assertIn("舊制延伸名單", sender.call_args.args[0])
+        payload = db.collection.return_value.document.return_value.set.call_args.args[0]
+        self.assertEqual(payload["telegram_accepted_at"], NOW)
+        self.assertNotIn("867", str(payload))
+        self.assertNotIn("舊制延伸名單", str(payload))
+
+    @patch("legacy_extension_notices.evaluate_extension_watchlist", return_value=([], {"gap_below_zone": 1}))
+    def test_audit_failure_does_not_create_or_retry_a_notification(self, _evaluate):
+        db, sender = Mock(), Mock()
+        db.collection.side_effect = OSError("test-denied")
+        result = send_legacy_extension(db=db, watchlist=self.watch(), send_text=sender,
+                                       clock=lambda: NOW, evidence_loader=Mock(return_value=None))
+        self.assertEqual(result["status"], "no_verified_match")
+        sender.assert_not_called()
+
+    def test_failed_data_loader_is_distinct_from_an_evaluated_empty_list(self):
+        db, sender = Mock(), Mock()
+        with self.assertRaises(TimeoutError):
+            send_legacy_extension(db=db, watchlist=self.watch(), send_text=sender,
+                                  clock=lambda: NOW, evidence_loader=Mock(side_effect=TimeoutError()))
+        payload = db.collection.return_value.document.return_value.set.call_args.args[0]
+        self.assertEqual(payload["outcome"], "evidence_request_failed")
+        self.assertEqual(payload["rows"][0]["reason"], "evidence_request_failed")
+        sender.assert_not_called()
 
 
 if __name__ == "__main__":
