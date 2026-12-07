@@ -27,6 +27,20 @@ def quotes(now=None, final=False):
                      "status": "ok", "final": final}}
 
 
+class FrozenLegacyZoneTests(unittest.TestCase):
+    def test_freeze_keeps_only_legacy_bounds_separate_from_new_bounds(self):
+        from prediction_notifications import _compact_rows
+        plan = {"Entry_Low": 100, "Entry_High": 105, "Entry_Stop": 97}
+        both = {"代號": "2330", "Execution_Versions": ["new", "legacy"],
+                "Entry_Low": 200, "Entry_High": 220, "Legacy_Entry_Plan": plan}
+        new = {**both, "代號": "2317", "Execution_Versions": ["new"]}
+        frozen = _compact_rows([both, new])
+        self.assertEqual(frozen[0]["Legacy_Notice_Zone"], {"Entry_Low": 100, "Entry_High": 105})
+        self.assertNotIn("Legacy_Notice_Zone", frozen[1])
+        self.assertNotIn("Entry_Low", frozen[0])
+        self.assertEqual(plan["Entry_Stop"], 97)
+
+
 class PredictionNotificationTests(unittest.TestCase):
     def setUp(self):
         self.db = _Database()

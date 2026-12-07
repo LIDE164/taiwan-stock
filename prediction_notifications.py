@@ -56,7 +56,15 @@ class PredictionNotReady(ValueError):
 def _compact_rows(rows):
     keys = ("代號", "名稱", "Data_Date", "Revenue_Source", "Institutional_Source",
             "Execution_Versions", "Execution_Version_Label")
-    return [{key: deepcopy(row.get(key)) for key in keys} for row in rows]
+    compact = []
+    for row in rows:
+        item = {key: deepcopy(row.get(key)) for key in keys}
+        versions = row.get("Execution_Versions")
+        legacy = row.get("Legacy_Entry_Plan")
+        if isinstance(versions, (list, tuple)) and "legacy" in versions and isinstance(legacy, Mapping):
+            item["Legacy_Notice_Zone"] = {key: deepcopy(legacy.get(key)) for key in ("Entry_Low", "Entry_High")}
+        compact.append(item)
+    return compact
 
 
 def _validate_watchlist(value, trading_date):

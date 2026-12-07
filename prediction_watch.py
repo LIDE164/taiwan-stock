@@ -148,6 +148,38 @@ def _quote_values(quote: Any, day: date, now: datetime) -> tuple[dict[str, Any] 
     }, reason
 
 
+def _legacy_price_notice(row: Mapping[str, Any], opening: float | None, price: float | None,
+                         slot: str, now: datetime, observed: datetime) -> str:
+    """An advisory for the frozen legacy zone, not a new signal or fill."""
+    versions = row.get("Execution_Versions")
+    if slot == "close" or not isinstance(versions, (list, tuple)) or "legacy" not in versions:
+        return ""
+    zone = row.get("Legacy_Notice_Zone")
+    if not isinstance(zone, Mapping):
+        return ""
+    low, high = _number(zone.get("Entry_Low")), _number(zone.get("Entry_High"))
+    if low is None or high is None or low > high:
+        return ""
+
+    notes: list[str] = []
+    zone_label = f"{_price(low)}–{_price(high)}"
+    if opening is not None and opening < low:
+        notes.append(f"開盤 {_price(opening)} 低於下緣；原開盤計畫跳過，拉回也需重判")
+    elif slot == "0900" and opening is not None and opening > high:
+        notes.append(f"開盤 {_price(opening)} 高於上緣；不追價")
+
+    # A verified open is a session fact. A current-price warning requires
+    # a trade observed in this hour, within the normal quote-lag tolerance.
+    if price is not None and observed.time() >= time(int(slot[:2])) and now - observed <= timedelta(minutes=20):
+        if price < low:
+            notes.append(f"現價 {_price(price)} 低於下緣，不視為有效進場")
+        elif price > high:
+            notes.append(f"現價 {_price(price)} 高於上緣，不追價")
+    if not notes:
+        return ""
+    return f"⚠️ 舊制價位提醒（原區間 {zone_label}）：{'；'.join(notes)}。"
+
+
 def _stock_lines(row: Mapping[str, Any], quote: Any, day: date, slot: str, now: datetime) -> str:
     ticker = normalize_ticker(row.get("代號"))
     if not ticker:
@@ -170,10 +202,12 @@ def _stock_lines(row: Mapping[str, Any], quote: Any, day: date, slot: str, now: 
         state = reason + ("；僅保留已驗證開盤價" if opening is not None else "；不以預測價代替")
     else:
         state = "延遲／舊報價" if values["delayed"] else "最新取得報價，非逐筆即時"
+    notice = _legacy_price_notice(row, opening, price, slot, now, values["observed"])
     return (
         f"{title}\n開盤 {_price(opening)}｜{label} {_price(price)}\n"
         f"較開盤 {_change(price, opening)}｜較昨收 {_change(price, previous)}\n"
         f"行情 {values['observed']:%H:%M:%S}｜{values['source']}｜{state}"
+        + (f"\n{notice}" if notice else "")
     )
 
 
