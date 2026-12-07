@@ -718,15 +718,16 @@ def _completed_late_backup_rows(now):
         receipts = {}
         for kind in ("daily_top10", "daily_executable", "daily_tracking_performance", "daily_research"):
             snapshot = db.collection("notifications").document(f"{kind}_{day}").get()
-            receipts[kind] = snapshot.to_dict() if snapshot.exists else {}
+            if snapshot.exists:
+                receipts[kind] = snapshot.to_dict()
         # Same-date receipts may belong to a superseded forced rescan. The
         # research fingerprint binds successful delivery to the entire current
         # saved population and report version, without any market-data fetch.
-        research = receipts["daily_research"]
+        research = receipts.get("daily_research")
         if not isinstance(research, Mapping) or research.get("fingerprint") != report_fingerprint(rows, day):
             return None
         performance_is_empty = False
-        if not complete_performance_receipt(receipts["daily_tracking_performance"], day):
+        if not complete_performance_receipt(receipts.get("daily_tracking_performance"), day):
             history = db.collection("top10_tracking_history").document(day).get()
             history_document = history.to_dict() if history.exists else None
             history_data = (history_document.get("data", history_document)
@@ -745,7 +746,11 @@ def _completed_late_backup_rows(now):
             report = build_tracking_performance_report(records, positions, day, cumulative_summary=cumulative)
             count = report.get("tracked_count")
             performance_is_empty = isinstance(count, int) and not isinstance(count, bool) and count == 0
-        return rows if complete_daily_receipts(receipts, day, performance_is_empty=performance_is_empty) else None
+        official_top10_is_empty = not select_executable_top10(rows)
+        return rows if complete_daily_receipts(
+            receipts, day, performance_is_empty=performance_is_empty,
+            official_top10_is_empty=official_top10_is_empty,
+        ) else None
     except Exception:
         # Missing, ambiguous or inaccessible state is not evidence of delivery.
         return None
@@ -1155,10 +1160,13 @@ def stock_frame_matches_scan_date(frame, scan_date):
 
 
 def send_daily_top10_notification(scan_results, trading_date, *, resend=False):
-    """Send the executable Top-10 once per distinct daily ranking."""
+    """Send only nonempty official new-system Top-10 lists, deduplicated."""
+    top10 = select_executable_top10(scan_results)
+    if not top10:
+        logging.info("%s 新制可執行 Top10 為空，不寄送新制專屬圖片。", trading_date)
+        return False
     if db is None:
         raise RuntimeError("Firestore 未初始化，無法確認 Telegram 通知狀態")
-    top10 = select_executable_top10(scan_results)
     fingerprint = _top10_notification_fingerprint(top10, trading_date)
     def send_pages(skip, before_page, after_page):
         token, chat_id = _telegram_credentials()
@@ -1607,7 +1615,7 @@ def run_daily_scan(
                 and is_scheduled_session(started_at.astimezone(TPE).date()) is True):
             completed_rows = None if force or resend_telegram else _completed_late_backup_rows(started_at)
             if completed_rows is not None:
-                logging.info("已完成備援延遲，唯讀略過；既有盤後榜單及四類通知收件均已核實。")
+                logging.info("已完成備援延遲，唯讀略過；既有盤後榜單及應寄通知的收件狀態均已核實。")
                 return completed_rows
             raise RuntimeError("每日掃描排程延誤，已錯過安全補掃時段；未更新榜單，不沿用舊榜宣告成功")
         if force:
@@ -1631,7 +1639,7 @@ def run_daily_scan(
         if completed_rows is not None:
             # This is a read-only no-op, not a publication; crossing 09:00
             # while reading receipts must not turn a completed run into error.
-            logging.info("%s 榜單與四類通知已核實完成，備援唯讀略過；不重新下載行情或重送。",
+            logging.info("%s 榜單與應寄通知已核實完成，備援唯讀略過；不重新下載行情或重送。",
                          window.analysis_date.isoformat())
             return completed_rows
 

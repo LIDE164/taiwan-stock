@@ -159,15 +159,16 @@ class ScannerTelegramTests(unittest.TestCase):
     def test_waiting_names_do_not_fill_the_daily_top10(self):
         waiting = [dict(self.rows[0], Entry_Status="等待拉回")]
         with (
-            patch.object(scanner, "db", self.db),
-            patch.object(scanner, "_telegram_credentials", return_value=("token", "chat")),
-            patch.object(scanner, "send_top10_photo", side_effect=_image_sender(103)) as send,
+            patch.object(scanner, "db", None),
+            patch.object(scanner, "_telegram_credentials") as credentials,
+            patch.object(scanner, "send_top10_photo") as send,
+            patch.object(scanner, "deliver_images") as deliver,
         ):
-            self.assertTrue(scanner.send_daily_top10_notification(waiting, "2026-08-27"))
-        send.assert_called_once_with([], "2026-08-27", "token", "chat", before_send=ANY)
-        saved = self.db.collection("notifications").document("daily_top10_2026-08-27").value
-        self.assertEqual(saved["ranking_count"], 0)
-        self.assertEqual(saved["ranking_type"], "executable")
+            self.assertFalse(scanner.send_daily_top10_notification(waiting, "2026-08-27"))
+            self.assertFalse(scanner.send_daily_top10_notification([], "2026-08-27", resend=True))
+        credentials.assert_not_called()
+        send.assert_not_called()
+        deliver.assert_not_called()
 
     def test_executable_image_has_independent_deduplication(self):
         ready = [dict(
