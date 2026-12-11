@@ -81,11 +81,13 @@ def build_new_strategy_watch(
             continue
         if (
             row.get("Critical_Data_Ready") is not True
-            or row.get("Market_Regime") not in ("多頭", "震盪")
             or _number(row.get("Market_Return")) is None
             or _number(row.get("Data_Completeness", row.get("Confidence"))) is None
         ):
-            excluded["關鍵資料未核實或大盤不宜開新多單"] += 1
+            excluded["關鍵資料缺漏或未核實"] += 1
+            continue
+        if row.get("Market_Regime") not in ("多頭", "震盪"):
+            excluded["大盤風控未通過"] += 1
             continue
 
         training = _count(row.get("Backtest_Samples"))

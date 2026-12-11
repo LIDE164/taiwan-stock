@@ -56,6 +56,25 @@ class ResearchUITests(unittest.TestCase):
         self.assertEqual(len(app.dataframe), 1)
         self.assertTrue(any("樣本不足" in caption.value for caption in app.caption))
 
+    def test_confirmed_pullback_comparison_renders_separate_versions(self):
+        from research_technical import _summary
+
+        metrics = {"overall": _summary([]), "validation": _summary([])}
+        version = {"metrics": metrics, "validation_by_regime": {}}
+        report = {"status": "ok", "window_start": "2026-06-01", "window_end": "2026-09-23",
+                  "validation_start": "2026-08-03", "verified_sessions": 80, "notes": [],
+                  "versions": {"baseline": version, "confirmed": version},
+                  "research_only": True, "execution_approved": False}
+        with patch("research_ui.compare_confirmed_pullback", return_value=report) as compare:
+            app = self.app("策略回測")
+            app.selectbox[0].set_value("pullback_compare").run()
+            compare.assert_not_called()
+            self.button(app, "執行研究").click().run()
+            self.assertEqual(len(app.exception), 0)
+            self.assertEqual(len(app.dataframe), 1)
+            self.assertEqual(set(app.dataframe[0].value["版本"]), {"現行基準", "加隔日確認"})
+            compare.assert_called_once()
+
     def test_portfolio_inputs_and_read_only_result_render(self):
         app = self.app("投資組合風險")
         app.text_area[0].set_value("2330,50,半導體").run()

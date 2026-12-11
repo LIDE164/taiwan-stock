@@ -260,10 +260,14 @@ def _custom_trades(observed: pd.DataFrame, strategy: str, lookback: int) -> tupl
     return trades, diagnostics
 
 
-def _existing_trades(observed: pd.DataFrame, lookback: int) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+def _existing_trades(
+    observed: pd.DataFrame, lookback: int, *, confirm_pullback: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     from analysis_core import apply_technical_indicators, calculate_historical_performance
 
-    result = calculate_historical_performance(apply_technical_indicators(observed), lookback_days=lookback)
+    result = calculate_historical_performance(
+        apply_technical_indicators(observed), lookback_days=lookback, research_confirm_pullback=confirm_pullback,
+    )
     trades = []
     for original in result.get("trades", []):
         trade = dict(original)
@@ -311,3 +315,70 @@ def run_research_backtest(frame: pd.DataFrame, strategy: str, as_of: Any, lookba
         }
     except (TypeError, ValueError, OverflowError, KeyError) as exc:
         return {"status": "unavailable", "strategy": strategy, "reason": str(exc), "metrics": {}, "trades": [], "notes": []}
+
+
+
+def compare_confirmed_pullback(
+    frame: pd.DataFrame, as_of: Any, lookback: int = 380, *, benchmark: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Compare both variants on identical dated inputs and a common held-out interval."""
+    from market_calendar import is_scheduled_session
+
+    flags = {"research_only": True, "execution_approved": False}
+    try:
+        if isinstance(lookback, bool) or not isinstance(lookback, int) or not 30 <= lookback <= 500:
+            raise ValueError("回看區間須為 30～500 個交易日")
+        observed, cutoff = _observations(frame, as_of)
+        # Do not silently treat missing calendar coverage as a rejected opportunity.
+        window = observed.tail(lookback)
+        known_tail: list[pd.Timestamp] = []
+        for session in reversed(window.index):
+            if is_scheduled_session(session.date()) is not True:
+                break
+            known_tail.append(session)
+        if len(observed) < 61 or len(known_tail) < 30:
+            raise ValueError("不足 30 個可核實交易日或缺少均線暖機資料")
+        days = list(reversed(known_tail))
+        validation_start = str(days[(len(days) * 7) // 10].date())
+        regime_by_day: dict[str, str] = {}
+        if benchmark is not None:
+            try:
+                bench, _ = _observations(benchmark, cutoff)
+                ma60 = bench.Close.rolling(60, min_periods=60).mean()
+                regime_by_day = {
+                    str(session.date()): ("強勢（指數不低於 60MA）" if close >= mean else "弱勢（指數低於 60MA）")
+                    for session, close, mean in zip(bench.index, bench.Close, ma60) if np.isfinite(mean)
+                }
+            except (TypeError, ValueError, OverflowError, KeyError):
+                pass
+
+        comparisons = {}
+        for key, enabled in (("baseline", False), ("confirmed", True)):
+            trades, diagnostics, _ = _existing_trades(observed, len(days), confirm_pullback=enabled)
+            validation = [trade for trade in trades if trade["signal_date"] >= validation_start]
+            training = [trade for trade in trades if trade["exit_date"] < validation_start]
+            groups: dict[str, list[dict[str, Any]]] = {}
+            for trade in validation:
+                regime = regime_by_day.get(trade["signal_date"], "市況未核實")
+                groups.setdefault(regime, []).append(trade)
+            comparisons[key] = {
+                "metrics": {"overall": _summary(trades), "training": _summary(training),
+                            "validation": _summary(validation)},
+                "validation_by_regime": {regime: _summary(rows) for regime, rows in groups.items()},
+                "split_crossing_excluded": len(trades) - len(validation) - len(training),
+                "diagnostics": diagnostics, "trades": trades,
+            }
+        return {
+            **flags, "status": "ok", "window_start": str(days[0].date()),
+            "window_end": str(days[-1].date()), "validation_start": validation_start,
+            "verified_sessions": len(days), "requested_sessions": lookback,
+            "benchmark_available": bool(regime_by_day), "versions": comparisons,
+            "notes": [
+                "只加入原本等拉回的情境：隔一交易日的日 K 不跌破原下緣、收在區間，"
+                "再下一交易日開盤仍在原區間才模擬，不用收盤訊號假裝可在同根成交。",
+                "兩版用同一日期切分；跨界單不算訓練或驗證。回撤只看已平倉序列，並非帳戶回撤。",
+                "只回放已提供的技術日線，不還原當時財報或籌碼，亦不推論實際成交或未來獲利。",
+            ],
+        }
+    except (TypeError, ValueError, OverflowError, KeyError) as exc:
+        return {**flags, "status": "unavailable", "reason": str(exc)}
