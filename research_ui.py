@@ -16,7 +16,7 @@ from new_strategy_watch import build_new_strategy_watch
 from research_benchmark import ResearchBenchmarkError, load_research_benchmark
 from research_news import fetch_company_events
 from research_portfolio import analyze_portfolio, build_daily_checklist
-from research_technical import analyze_timeframes, run_research_backtest
+from research_technical import analyze_timeframes, compare_confirmed_pullback, run_research_backtest
 from research_workspace import build_research_ideas, parse_holdings
 
 TPE = timezone(timedelta(hours=8))
@@ -269,8 +269,12 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
             st.caption("只用原區間觀察，隔日若開低跌破下緣就取消；未觸及不追價，下一個交易日結束後失效。")
         else:
             st.info("沒有符合觀察條件的候選，不降分或拿舊制補榜。")
-        with st.expander("未列入原因"):
-            st.write(watch["excluded"])
+        with st.expander("未列入原因", expanded=not watch["rows"]):
+            if watch["excluded"]:
+                st.dataframe(pd.DataFrame([{"原因": reason, "檔數": count}
+                                           for reason, count in watch["excluded"].items()]),
+                             hide_index=True, width="stretch")
+            st.caption("每檔只計第一個不符條件。樣本不足但通過其他觀察條件的股票，列在上方觀察名單。")
         _download(watch, "new-strategy-conditional-watch")
     elif module == "交易候選":
         st.caption(f"依保存掃描資料研究：{scan_date or '日期未確認'}；最多 5 檔，僅現行新制合格候選。不是今天全市場即時掃描。")
@@ -308,8 +312,10 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
         as_of = _dates(scan_date)
         strategy, lookback = "existing", 380
         if module == "策略回測":
-            strategy = st.selectbox("策略（獨立研究，不覆寫原模型）", ["existing", "ma_cross", "rsi_rebound"],
-                                    format_func=lambda s: {"existing": "現有模型", "ma_cross": "均線交叉研究基準", "rsi_rebound": "RSI 反彈研究基準（不是背離）"}[s])
+            strategy = st.selectbox("策略（獨立研究，不覆寫原模型）", ["existing", "pullback_compare", "ma_cross", "rsi_rebound"],
+                                    format_func=lambda s: {"existing": "現有模型",
+                                                           "pullback_compare": "隔日確認回測對照（紙上研究）",
+                                                           "ma_cross": "均線交叉研究基準", "rsi_rebound": "RSI 反彈研究基準（不是背離）"}[s])
             lookback = int(st.number_input("回看交易日數", min_value=90, max_value=500, value=380, step=10))
             st.caption("自訂策略限台股成本口徑；指數本身不能直接交易，不用台股稅費假裝指數實盤回測。")
         key = f"{module}:{ticker}:{as_of}:{strategy}:{lookback}"
@@ -319,8 +325,15 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
                     raise ValueError("指數可做技術分析；回測請先選擇可交易商品，不能套用股票交易成本。")
                 with st.spinner("讀取行情與計算；不更新原榜單…"):
                     frame = load_history(ticker)
-                    report = (analyze_timeframes(frame, as_of) if module == "日週線技術"
-                              else run_research_backtest(frame, strategy, as_of, lookback=lookback))
+                    if strategy == "pullback_compare":
+                        try:
+                            benchmark = load_history("^TWII")
+                        except Exception:
+                            benchmark = None
+                        report = compare_confirmed_pullback(frame, as_of, lookback, benchmark=benchmark)
+                    else:
+                        report = (analyze_timeframes(frame, as_of) if module == "日週線技術"
+                                  else run_research_backtest(frame, strategy, as_of, lookback=lookback))
                     outputs[key] = (report, frame)
             except Exception as exc:
                 outputs.pop(key, None)
@@ -329,6 +342,26 @@ def render_research_workspace(*, scan_records, scan_date, scan_stale, load_histo
             report, frame = outputs[key]
             if report.get("status") not in ("ok", "complete"):
                 st.warning(report.get("reason") or "資料不足，無法形成完整結論。")
+            if strategy == "pullback_compare":
+                if report.get("status") == "ok":
+                    st.caption(f"共同區間 {report['window_start']}～{report['window_end']}｜"
+                               f"驗證起日 {report['validation_start']}｜可核實 {report['verified_sessions']} 日")
+                    comparison_rows = []
+                    for version, values in report["versions"].items():
+                        name = "現行基準" if version == "baseline" else "加隔日確認"
+                        for label, metrics in [("全部", values["metrics"]["overall"]),
+                                               ("驗證期", values["metrics"]["validation"]),
+                                               *values["validation_by_regime"].items()]:
+                            comparison_rows.append({
+                                "版本": name, "區段": label, "完成筆數": metrics["samples"],
+                                "平均淨報酬%": shown(metrics["avg_return_pct"]),
+                                "平倉序列回撤%": shown(metrics["max_drawdown_closed_trade_pct"]),
+                            })
+                    st.dataframe(pd.DataFrame(comparison_rows), hide_index=True, width="stretch")
+                    for note in report["notes"]:
+                        st.caption(note)
+                    _download(report, "confirmed-pullback-comparison")
+                return
             if module == "日週線技術":
                 for period, title in (("daily", "日線"), ("weekly", "已結束週線")):
                     section = report.get(period, {})

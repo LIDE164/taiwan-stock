@@ -674,6 +674,61 @@ def _bars_observable_after_fill(
     return adjusted
 
 
+def _confirmed_pullback_open(
+    signal_data: dict[str, Any],
+    plan: dict[str, Any],
+    bars: pd.DataFrame,
+    signal_idx: int,
+    max_loss: float,
+    cost_model: TaiwanStockCostModel,
+) -> tuple[int | None, str]:
+    """Paper-only: confirm on the next close and observe a later open."""
+    from entry_readiness import (
+        READY_STATUS, WAIT_ABOVE_PULLBACK_REASON, WAIT_PULLBACK_STATUS, build_entry_readiness,
+    )
+    from market_calendar import is_scheduled_session, next_scheduled_session
+
+    if (plan.get("Entry_Status") != WAIT_PULLBACK_STATUS
+            or plan.get("Entry_Plan_Type") != "pullback"
+            or plan.get("Entry_Reason") != WAIT_ABOVE_PULLBACK_REASON):
+        return None, "not_above_valid_pullback"
+    low = strict_float(plan.get("Entry_Low"))
+    high = strict_float(plan.get("Entry_High"))
+    if low is None or high is None or not 0 < low <= high:
+        return None, "invalid_frozen_zone"
+    i = signal_idx + 1
+    day = str(bars.index[signal_idx])[:10]
+    retest_day = next_scheduled_session(day) if is_scheduled_session(day) is True else None
+    entry_day = next_scheduled_session(retest_day) if retest_day else None
+    if (i + 1 >= len(bars) or not retest_day or not entry_day
+            or str(bars.index[i])[:10] != retest_day.isoformat()
+            or str(bars.index[i + 1])[:10] != entry_day.isoformat()):
+        return None, "sessions_missing_or_unverified"
+    retest = bars.iloc[i]
+    opening = strict_float(retest.get("Open"))
+    bottom = strict_float(retest.get("Low"))
+    close = strict_float(retest.get("Close"))
+    volume = strict_float(retest.get("Volume"))
+    if opening is None or bottom is None or close is None or volume is None or volume <= 0:
+        return None, "confirmation_data_missing"
+    if opening < low or bottom < low:
+        return None, "support_broken_on_retest"
+    if not low <= close <= high:
+        return None, "confirmation_close_outside_zone"
+    execution_open = strict_float(bars.iloc[i + 1].get("Open"))
+    if execution_open is None or not low <= execution_open <= high:
+        return None, "entry_open_outside_zone"
+    # Retain signal-day controls (including its volume evidence) and recheck cost
+    # and no-chase with the obtainable open; do not use the entry day's high/low.
+    check = build_entry_readiness(
+        {**signal_data, "收盤價": execution_open}, intraday=True, baseline_plan=plan,
+        max_loss_per_trade=max_loss, cost_model=cost_model,
+    )
+    if check.get("Entry_Status") != READY_STATUS or check.get("Entry_Ready") is not True:
+        return None, "entry_risk_or_volume"
+    return i + 1, "entry_open_in_frozen_zone"
+
+
 def calculate_historical_performance(
     df_slice: pd.DataFrame,
     target_mult: float = 1.5,
@@ -695,7 +750,14 @@ def calculate_historical_performance(
     enable_trailing: bool = False,
     filter_low_conf: bool = False,
     filter_high_conflict: bool = False,
+    research_confirm_pullback: bool = False,
 ) -> Dict[str, Any]:
+    research_metadata: Dict[str, Any] = (
+        {"backtest_schema": "research_confirmed_pullback_v1",
+         "backtest_scope": "紙上對照：隔日收盤確認後，再下一交易日開盤才可能進場",
+         "research_only": True, "execution_approved": False}
+        if research_confirm_pullback else {}
+    )
     # Every evaluated signal reaches one terminal bucket. These counts explain
     # sparse samples without relaxing any of the execution requirements.
     diagnostics: Dict[str, Any] = {
@@ -727,6 +789,10 @@ def calculate_historical_performance(
         "validation": 0,
     }
 
+    if research_confirm_pullback:
+        diagnostics["research_pullback_blocked"] = {}
+        diagnostics["research_pullback_completed"] = 0
+
     def reject(stage: str, reason: str) -> None:
         diagnostics[f"{stage}_rejected"] += 1
         reasons = diagnostics[f"{stage}_rejected_reasons"]
@@ -749,6 +815,7 @@ def calculate_historical_performance(
         "trades": [],
         "backtest_scope": BACKTEST_SCOPE,
         "backtest_schema": BACKTEST_SCHEMA,
+        **research_metadata,
         "diagnostics": diagnostics,
         "validation_win_rate": 0.0,
         "validation_samples": 0,
@@ -911,15 +978,24 @@ def calculate_historical_performance(
             statuses = diagnostics["plan_rejected_statuses"]
             statuses["invalid_plan_input"] = statuses.get("invalid_plan_input", 0) + 1
             continue
+        paper_idx = None
         if entry_plan.get("Entry_Status") != READY_STATUS:
-            reject("plan", str(entry_plan.get("Entry_Reason") or "unspecified"))
-            status = str(entry_plan.get("Entry_Status") or "unspecified")
-            statuses = diagnostics["plan_rejected_statuses"]
-            statuses[status] = statuses.get(status, 0) + 1
-            continue
+            if research_confirm_pullback:
+                paper_idx, paper_reason = _confirmed_pullback_open(
+                    signal_data, entry_plan, df_slice, actual_idx, max_loss_per_trade, cost_model,
+                )
+                if paper_idx is None:
+                    research_blocked = diagnostics["research_pullback_blocked"]
+                    research_blocked[paper_reason] = research_blocked.get(paper_reason, 0) + 1
+            if paper_idx is None:
+                reject("plan", str(entry_plan.get("Entry_Reason") or "unspecified"))
+                status = str(entry_plan.get("Entry_Status") or "unspecified")
+                statuses = diagnostics["plan_rejected_statuses"]
+                statuses[status] = statuses.get(status, 0) + 1
+                continue
         diagnostics["plan_ready"] += 1
 
-        entry_idx = actual_idx + 1
+        entry_idx = paper_idx if paper_idx is not None else actual_idx + 1
         entry_row = df_slice.iloc[entry_idx]
         entry_low = strict_float(entry_plan.get("Entry_Low"))
         entry_high = strict_float(entry_plan.get("Entry_High"))
@@ -1034,6 +1110,9 @@ def calculate_historical_performance(
         result["planned_net_risk"] = round(risk_estimate.estimated_net_loss, 2)
         trades.append(result)
         diagnostics["completed"] += 1
+        if paper_idx is not None:
+            result["research_pullback_confirmed"] = True
+            diagnostics["research_pullback_completed"] += 1
         buy_dates.append(df_slice.index[entry_idx])
 
     if not trades:
@@ -1087,6 +1166,7 @@ def calculate_historical_performance(
         "trades": trades,
         "backtest_scope": BACKTEST_SCOPE,
         "backtest_schema": BACKTEST_SCHEMA,
+        **research_metadata,
         "diagnostics": diagnostics,
         "validation_win_rate": validation_stats["adjusted_win_rate"],
         "validation_samples": validation_count,
