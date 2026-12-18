@@ -933,6 +933,17 @@ def render_top10_image(results: Sequence[Mapping[str, Any]], trading_date: str) 
     return output.getvalue()
 
 
+def _comparison_action_lines(entry_zone_text: str) -> tuple[str, str]:
+    """Action-first copy for the dated post-close comparison image only."""
+    low, separator, high = entry_zone_text.partition("–")
+    if not separator or not low or not high:
+        return ("先觀察，不直接買", "進場區間未確認，不掛單")
+    return (
+        f"先等 {low} 附近回測守穩，不直接買",
+        f"開盤低於 {low} 取消；高於 {high} 不追",
+    )
+
+
 def render_executable_image(
     results: Sequence[Mapping[str, Any]],
     trading_date: str,
@@ -1053,8 +1064,14 @@ def render_executable_image(
                 fill=row["credibility_color"],
             )
             if comparison_mode:
-                for line_index, line in enumerate(row["analysis_lines"][:2]):
-                    prefix = "解析｜" if line_index == 0 else "新制｜"
+                legacy_only = row["execution_versions"] == ["legacy"]
+                if legacy_only:
+                    lines = _comparison_action_lines(row["entry_zone_text"])
+                    prefixes = ("結論｜", "條件｜")
+                else:
+                    lines = tuple(row["analysis_lines"][:2])
+                    prefixes = ("解析｜", "新制｜")
+                for line_index, (prefix, line) in enumerate(zip(prefixes, lines, strict=False)):
                     draw.text(
                         (128, top + 70 + line_index * 17),
                         _fit_text(draw, f"{prefix}{line}", _font(11, True), 455),

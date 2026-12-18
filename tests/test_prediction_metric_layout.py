@@ -61,7 +61,7 @@ def render_with_text_calls(records, *, comparison=False):
 
 
 class PredictionMetricLayoutTests(unittest.TestCase):
-    def assert_grouped_metrics(self, calls, *, rate="47.4%", sample="舊樣本 38｜中等可信"):
+    def assert_grouped_metrics(self, calls, *, rate="47.4%", sample="舊樣本 38｜中等可信", analysis_prefix="解析｜"):
         def single(text):
             matches = [call for call in calls if call["text"] == text]
             self.assertEqual(len(matches), 1, f"Expected one draw of {text!r}")
@@ -71,7 +71,7 @@ class PredictionMetricLayoutTests(unittest.TestCase):
         win_rate = single(f"舊制技術回測 {rate}")
         evidence = single(sample)
         stock = next(call for call in calls if call["text"].startswith("2330 "))
-        analysis = next(call for call in calls if call["text"].startswith("解析｜"))
+        analysis = next(call for call in calls if call["text"].startswith(analysis_prefix))
         current_samples = single("新制 全2/訓1/驗1")
         financial = single("現價 / 漲跌")
 
@@ -109,9 +109,17 @@ class PredictionMetricLayoutTests(unittest.TestCase):
         ):
             with self.subTest(versions=versions):
                 calls, size, image_format = render_with_text_calls([
-                    prediction_record(Execution_Versions=versions, Execution_Version_Label=label),
+                    prediction_record(
+                        Execution_Versions=versions, Execution_Version_Label=label,
+                        Legacy_Entry_Evaluation={"Entry_Low": 97, "Entry_High": 101},
+                    ),
                 ], comparison=True)
-                self.assert_grouped_metrics(calls)
+                legacy_only = versions == ["legacy"]
+                self.assert_grouped_metrics(calls, analysis_prefix="結論｜" if legacy_only else "解析｜")
+                if legacy_only:
+                    rendered = {call["text"] for call in calls}
+                    self.assertIn("結論｜先等 97 附近回測守穩，不直接買", rendered)
+                    self.assertIn("條件｜開盤低於 97 取消；高於 101 不追", rendered)
                 badge = next(call for call in calls if call["text"] == label)
                 score = next(call for call in calls if call["text"] == "80 分")
                 self.assertLess(badge["bbox"][3], score["xy"][1])
