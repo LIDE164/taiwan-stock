@@ -9,6 +9,7 @@ from research_delivery import DeliveryRejected, DeliveryUncertain
 from top10_telegram import (
     EXECUTABLE_GAP_RISK_TEXT,
     EXECUTABLE_RISK_MODEL_TEXT,
+    _comparison_action_lines,
     _tracking_strategy_footer,
     _send_document_bytes,
     _send_photo_bytes,
@@ -715,6 +716,19 @@ class Top10TelegramTests(unittest.TestCase):
             "tracking-performance-2026-08-28-p2-of-2.png",
         )
         self.assertEqual(sent_callbacks, [(2, 321, 2)])
+
+
+class ComparisonActionCopyTests(unittest.TestCase):
+    def test_price_levels_and_clear_action(self):
+        for zone, low, high in (("525–551", "525", "551"), ("316–328.5", "316", "328.5")):
+            with self.subTest(zone=zone):
+                self.assertEqual(
+                    _comparison_action_lines(zone),
+                    (f"先等 {low} 附近回測守穩，不直接買", f"開盤低於 {low} 取消；高於 {high} 不追"),
+                )
+
+    def test_unverified_entry_zone_never_suggests_order(self):
+        self.assertEqual(_comparison_action_lines("--"), ("先觀察，不直接買", "進場區間未確認，不掛單"))
 
 
 if __name__ == "__main__":
