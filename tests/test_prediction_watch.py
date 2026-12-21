@@ -177,7 +177,7 @@ class PredictionSlotTests(unittest.TestCase):
                 self.assertEqual(notification_slot(now(clock)), slot)
 
     def test_holiday_weekend_and_unknown_year_do_not_send(self):
-        for day in ("2026-10-03", "2026-10-09", "2026-09-28", "2027-10-05"):
+        for day in ("2026-10-03", "2026-10-09", "2026-09-28", "2028-10-05"):
             self.assertIsNone(notification_slot(now(day=day)))
 
     def test_time_zone_conversion_and_naive_rejection(self):
@@ -219,7 +219,7 @@ class PredictionSelectionTests(unittest.TestCase):
                 select_prediction_rows(manifest, now())
 
     def test_unknown_year_and_nontrading_today_raise(self):
-        for day in ("2027-10-05", "2026-10-03", "2026-10-09"):
+        for day in ("2028-10-05", "2026-10-03", "2026-10-09"):
             with self.assertRaises(ValueError):
                 select_prediction_rows({"scan_date": "2026-10-02", "data": []}, now(day=day))
 
@@ -374,7 +374,7 @@ class PredictionMessagesTests(unittest.TestCase):
         for changes in ({"analysis_date": "2026-10-01"}, {"analysis_date": "2026-10-04"},
                         {"trading_date": "2026-10-06"}, {"trading_date": "unknown"},
                         {"slot": "0900"}, {"slot": "made_up"}, {"now": now("10:00:00")},
-                        {"now": now(day="2027-10-05")}):
+                        {"now": now(day="2028-10-05")}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 messages(**changes)
         for rows in ([None], [row(Data_Date="2026-10-01")], [row(代號="<invalid>")], "invalid"):

@@ -1,6 +1,7 @@
 """Offline TWSE sessions with explicitly verified emergency closures.
 
-The 2026 dates were verified against the official annual schedule on 2026-09-29.
+The 2026 and 2027 dates were verified against the TWSE annual schedules.
+The 2027 schedule: https://www.twse.com.tw/holidaySchedule/holidaySchedule?response=html&queryYear=116
 Emergency closures are added only after checking a dated official announcement.
 Other emergency/typhoon closures still require verification. Unknown years return ``None``;
 weekdays alone are not evidence of a Taiwan stock-exchange trading session.
@@ -41,6 +42,36 @@ _CLOSED_DATES_BY_YEAR = {
         "2026-09-25", "2026-09-28",
         "2026-10-09", "2026-10-10", "2026-10-25", "2026-10-26",
         "2026-12-25",
+    }),
+    # TWSE 116 年市場開休市日期, verified on 2026-12-04.
+    # February 2–3 are settlement-only; January 4, February 1 and February 11 trade.
+    2027: frozenset({
+        "2027-01-01",
+        "2027-02-02",
+        "2027-02-03",
+        "2027-02-04",
+        "2027-02-05",
+        "2027-02-06",
+        "2027-02-07",
+        "2027-02-08",
+        "2027-02-09",
+        "2027-02-10",
+        "2027-02-28",
+        "2027-03-01",
+        "2027-04-04",
+        "2027-04-05",
+        "2027-04-06",
+        "2027-04-30",
+        "2027-05-01",
+        "2027-06-09",
+        "2027-09-15",
+        "2027-09-28",
+        "2027-10-10",
+        "2027-10-11",
+        "2027-10-25",
+        "2027-12-24",
+        "2027-12-25",
+        "2027-12-31",
     }),
 }
 

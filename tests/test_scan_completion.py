@@ -39,7 +39,7 @@ class ScanCompletionTests(unittest.TestCase):
                                                        datetime.fromisoformat(stamp)), rows)
 
     def test_next_postclose_cannot_reuse_previous_day_and_unknown_calendar_stops(self):
-        for now in (NOW.replace(hour=15), NOW.replace(year=2027), NOW.replace(day=9, hour=15)):
+        for now in (NOW.replace(hour=15), NOW.replace(year=2028), NOW.replace(day=9, hour=15)):
             with self.subTest(now=now):
                 self.assertIsNone(completed_source_rows({"scan_date": DAY, "data": ROWS},
                                                        {"status": "completed", "trading_date": DAY}, now))

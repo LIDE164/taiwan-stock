@@ -93,7 +93,7 @@ class PredictionHealthCheckTests(unittest.TestCase):
     def test_no_due_slots_naive_clock_and_closed_sessions_do_not_read_database(self):
         db = Mock()
         for now in (moment("09:04:59"), moment("00:01:00"), moment().replace(tzinfo=None),
-                    moment(day="2026-10-09"), moment(day="2026-10-10"), moment(day="2027-10-06"), None):
+                    moment(day="2026-10-09"), moment(day="2026-10-10"), moment(day="2028-10-06"), None):
             with self.subTest(now=now):
                 self.assertFalse(has_completed_due_notifications(db, now))
         db.collection.assert_not_called()

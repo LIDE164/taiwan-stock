@@ -45,8 +45,22 @@ class ScanScheduleTests(unittest.TestCase):
             with self.subTest(moment=moment):
                 self.assertIsNone(scan_window(local(moment)))
 
+    def test_verified_2027_boundary_preserves_scan_windows(self):
+        cases = (
+            ("2026-12-31T16:17:00", "2026-12-31", "2027-01-01T09:00:00"),
+            ("2027-01-01T08:00:00", "2026-12-31", "2027-01-01T09:00:00"),
+            ("2027-01-04T08:00:00", "2026-12-31", "2027-01-04T09:00:00"),
+            ("2027-01-04T16:17:00", "2027-01-04", "2027-01-05T09:00:00"),
+        )
+        for moment, target, cutoff in cases:
+            with self.subTest(moment=moment):
+                window = scan_window(local(moment))
+                self.assertEqual(window.analysis_date.isoformat(), target)
+                self.assertEqual(window.publish_before, local(cutoff))
+        self.assertIsNone(scan_window(local("2027-01-01T16:17:00")))
+
     def test_unknown_year_or_unknown_previous_year_cannot_guess_a_session(self):
-        for moment in ("2027-01-05T16:00:00", "2026-01-01T05:30:00"):
+        for moment in ("2028-01-05T16:00:00", "2026-01-01T05:30:00"):
             with self.subTest(moment=moment), self.assertRaisesRegex(ValueError, "已驗證"):
                 scan_window(local(moment))
 
@@ -197,6 +211,7 @@ class ScannerScheduleIntegrationTests(unittest.TestCase):
         for moment in ("2026-10-06T10:00:00", "2026-10-09T15:00:00"):
             with (
                 self.subTest(moment=moment),
+                patch.dict(scanner.os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}),
                 patch.object(scanner, "db", object()),
                 patch.object(scanner, "call_with_backoff") as load,
             ):

@@ -173,7 +173,7 @@ class PredictionNotificationTests(unittest.TestCase):
         self.sender.assert_called_once()
 
     def test_outside_session_skips_before_loading_cloud(self):
-        for now in (moment(8), moment(15), moment().replace(day=9), moment().replace(year=2027)):
+        for now in (moment(8), moment(15), moment().replace(day=9), moment().replace(year=2028)):
             self.clock.return_value = now
             self.assertEqual(self.run_task(dry_run=False)["status"], "outside_session")
         self.manifest.assert_not_called()

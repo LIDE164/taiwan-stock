@@ -42,6 +42,15 @@ class NewStrategyWatchTests(unittest.TestCase):
         self.assertTrue(all("Entry_Status" not in row and "shares" not in row for row in result["rows"]))
         self.assertEqual(source, before)
 
+    def test_year_end_snapshot_is_evaluated_for_first_verified_2027_session(self):
+        day = "2026-12-31"
+        item = record(Data_Date=day, Price_Completed_Bar_Date=day)
+        report = build_new_strategy_watch([item], day)
+        self.assertEqual(report["valid_on"], "2027-01-04")
+        self.assertEqual(report["candidate_count"], 1)
+        self.assertEqual(report["rows"][0]["ticker"], item["代號"])
+        self.assertFalse(report["execution_approved"])
+
     def test_fail_closed_on_legacy_stale_info_rules_and_missing_proof(self):
         for changes in (
             {"Data_Date": "2026-12-02"}, {"Price_Completed_Bar_Date": "2026-12-02"},

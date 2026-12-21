@@ -64,7 +64,7 @@ class ScanFailureAlertTests(unittest.TestCase):
         self.assertEqual(set(self.db.documents), {("notifications", "scan_health_2026-10-06")})
         for stamp, expected in (("2026-10-07T10:00:00+08:00", "2026-10-06"),
                                 ("2026-10-10T03:00:00+08:00", "2026-10-08"),
-                                ("2027-10-06T16:00:00+08:00", "")):
+                                ("2028-10-06T16:00:00+08:00", "")):
             self.assertEqual(alerts.scan_target_date(datetime.fromisoformat(stamp)), expected)
         self.now = self.now.replace(hour=22)
         self.assertTrue(self.send())

@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 import pandas as pd
@@ -39,13 +40,15 @@ class ScannerFailFastTests(unittest.TestCase):
                 scanner.run_daily_scan(force=True, allow_intraday=True)
 
     def test_force_does_not_publish_before_postclose(self):
+        now = datetime(2026, 10, 6, 10, tzinfo=timezone(timedelta(hours=8)))
         with (
+            patch.dict(scanner.os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}),
             patch.object(scanner, "db", object()),
             patch.object(scanner, "should_run_postclose_scan", return_value=False),
             patch.object(scanner, "call_with_backoff") as market_loader,
         ):
             with self.assertRaisesRegex(RuntimeError, "盤中禁止"):
-                scanner.run_daily_scan(force=True)
+                scanner.run_daily_scan(force=True, clock=lambda: now)
         market_loader.assert_not_called()
 
 

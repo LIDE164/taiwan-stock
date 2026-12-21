@@ -368,7 +368,7 @@ class ReportCalendarTests(unittest.TestCase):
         self.assertEqual(known["date"], "2026-09-29")
         self.assertIn("twse.com.tw", known["calendar_source"])
         self.assertTrue(known["items"])
-        unknown = _checklist("2027-01-01", True)
+        unknown = _checklist("2028-01-01", True)
         self.assertIsNone(unknown["date"])
         self.assertEqual(unknown["items"], [])
 
