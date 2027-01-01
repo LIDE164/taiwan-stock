@@ -1,4 +1,4 @@
-name: Independent stock Telegram connection check
+name: Independent stock Telegram holiday notice
 on:
   push:
     branches: [independent-fa-telegram]
@@ -7,31 +7,42 @@ on:
 permissions:
   contents: read
 jobs:
-  verify-private-destination:
+  holiday-notice:
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Check existing private Telegram destination without sending
+      - name: Send dated holiday notice to configured channel
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.parse, urllib.request
+          import datetime, json, os, urllib.parse, urllib.request
+          today=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).date()
+          if today != datetime.date(2027,1,1):
+              raise SystemExit('Holiday notice not due; no message sent')
           token=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
           chat=os.environ.get('TELEGRAM_CHAT_ID','').strip()
           if not token or not chat:
               raise SystemExit('Telegram configuration missing')
-          try:
-              req=urllib.request.Request('https://api.telegram.org/bot'+token+'/getChat',
-                  data=urllib.parse.urlencode({'chat_id':chat}).encode(),method='POST')
-              with urllib.request.urlopen(req,timeout=20) as r: result=json.load(r)
-              if result.get('ok') is not True:
-                  raise SystemExit('Telegram rejected the destination check')
-              kind = result.get('result',{}).get('type')
-              print('Destination type: '+(kind if kind in ('private','group','supergroup','channel') else 'unknown'))
-              print('Numeric configured ID matches response: '+str(str(result.get('result',{}).get('id')) == chat))
-          except Exception:
-              raise SystemExit('Telegram destination check unavailable; no message sent')
-          print('Configured destination responded; no message sent')
+          def call(method, fields):
+              try:
+                  req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,
+                      data=urllib.parse.urlencode(fields).encode(),method='POST')
+                  with urllib.request.urlopen(req,timeout=20) as r: return json.load(r)
+              except Exception:
+                  raise SystemExit('Telegram request did not return a verified result; do not retry blindly')
+          result=call('getChat',{'chat_id':chat})
+          if result.get('ok') is not True or result.get('result',{}).get('type')!='channel' or str(result.get('result',{}).get('id'))!=chat:
+              raise SystemExit('Configured channel did not match; no message sent')
+          notice = ('【獨立獵股榜｜'+str(today)+'｜休市】\n'
+                    '結論：今天沒有新股票名單，不需採取交易行動。\n'
+                    '原因：元旦台股休市，下一交易日為 1/4（一）。\n'
+                    '獨立策略仍在官方資料整合驗證，暫不列實戰名單，也不拿舊榜補名單。\n'
+                    '下一步：開市後以新資料掃描，候選、空榜及資料不足分開回報。')
+          sent=call('sendMessage',{'chat_id':chat,'text':notice,'disable_web_page_preview':'true'})
+          if sent.get('ok') is not True or not isinstance(sent.get('result',{}).get('message_id'),int) or str(sent.get('result',{}).get('chat',{}).get('id'))!=chat:
+              raise SystemExit('Telegram acceptance not verified; do not retry blindly')
+          print('Telegram accepted the dated independent holiday notice')
           PY
