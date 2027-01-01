@@ -1,48 +1,48 @@
-name: Independent stock Telegram holiday notice
+name: Independent stock research Telegram delivery
 on:
   push:
     branches: [independent-fa-telegram]
     paths:
-      - '.github/workflows/independent_fa_telegram.yml'
+      - 'independent_fa/request.json'
 permissions:
   contents: read
+concurrency:
+  group: independent-fa-telegram
+  cancel-in-progress: false
 jobs:
-  holiday-notice:
+  independent-research:
     if: github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 12
     steps:
-      - name: Send dated holiday notice to configured channel
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore public revenue snapshots only
+        uses: actions/cache@v4
+        with:
+          path: independent_fa/snapshots
+          key: independent-fa-revenue-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: independent-fa-revenue-${{ runner.os }}-
+      - name: Test report formatting and encryption without sending
+        run: python3 independent_fa/telegram_run.py --self-test
+      - name: Validate request mode and date
+        id: request
+        run: |
+          python3 - <<'PY'
+          import json, datetime, os
+          from zoneinfo import ZoneInfo
+          data=json.load(open('independent_fa/request.json'))
+          if data.get('date') != str(datetime.datetime.now(ZoneInfo('Asia/Taipei')).date()) or data.get('mode') not in ('holiday','scan','qa'):
+              raise SystemExit('FA_SEND_NOT_ATTEMPTED stale or invalid request')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('mode='+data['mode']+'\n')
+          PY
+      - name: Read-only baseline quality check
+        if: steps.request.outputs.mode == 'qa'
+        run: python3 independent_fa/telegram_run.py --qa
+      - name: Generate dated report and send privately
+        if: steps.request.outputs.mode != 'qa'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: |
-          python3 - <<'PY'
-          import datetime, json, os, urllib.parse, urllib.request
-          today=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(hours=8)).date()
-          if today != datetime.date(2027,1,1):
-              raise SystemExit('Holiday notice not due; no message sent')
-          token=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
-          chat=os.environ.get('TELEGRAM_CHAT_ID','').strip()
-          if not token or not chat:
-              raise SystemExit('Telegram configuration missing')
-          def call(method, fields):
-              try:
-                  req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,
-                      data=urllib.parse.urlencode(fields).encode(),method='POST')
-                  with urllib.request.urlopen(req,timeout=20) as r: return json.load(r)
-              except Exception:
-                  raise SystemExit('Telegram request did not return a verified result; do not retry blindly')
-          result=call('getChat',{'chat_id':chat})
-          if result.get('ok') is not True or result.get('result',{}).get('type')!='channel' or str(result.get('result',{}).get('id'))!=chat:
-              raise SystemExit('Configured channel did not match; no message sent')
-          notice = ('【獨立獵股榜｜'+str(today)+'｜休市】\n'
-                    '結論：今天沒有新股票名單，不需採取交易行動。\n'
-                    '原因：元旦台股休市，下一交易日為 1/4（一）。\n'
-                    '獨立策略仍在官方資料整合驗證，暫不列實戰名單，也不拿舊榜補名單。\n'
-                    '下一步：開市後以新資料掃描，候選、空榜及資料不足分開回報。')
-          sent=call('sendMessage',{'chat_id':chat,'text':notice,'disable_web_page_preview':'true'})
-          if sent.get('ok') is not True or not isinstance(sent.get('result',{}).get('message_id'),int) or str(sent.get('result',{}).get('chat',{}).get('id'))!=chat:
-              raise SystemExit('Telegram acceptance not verified; do not retry blindly')
-          print('Telegram accepted the dated independent holiday notice')
-          PY
+        run: python3 independent_fa/telegram_run.py
