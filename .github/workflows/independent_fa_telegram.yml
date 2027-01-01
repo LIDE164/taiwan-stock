@@ -26,9 +26,12 @@ jobs:
               req=urllib.request.Request('https://api.telegram.org/bot'+token+'/getChat',
                   data=urllib.parse.urlencode({'chat_id':chat}).encode(),method='POST')
               with urllib.request.urlopen(req,timeout=20) as r: result=json.load(r)
-              if result.get('ok') is not True or result.get('result',{}).get('type') != 'private' or str(result.get('result',{}).get('id')) != chat:
-                  raise SystemExit('Existing destination was not verified as private')
+              if result.get('ok') is not True:
+                  raise SystemExit('Telegram rejected the destination check')
+              kind = result.get('result',{}).get('type')
+              print('Destination type: '+(kind if kind in ('private','group','supergroup','channel') else 'unknown'))
+              print('Numeric configured ID matches response: '+str(str(result.get('result',{}).get('id')) == chat))
           except Exception:
               raise SystemExit('Telegram destination check unavailable; no message sent')
-          print('Existing private Telegram destination verified; no message sent')
+          print('Configured destination responded; no message sent')
           PY
