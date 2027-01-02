@@ -133,7 +133,10 @@ def main():
     if mode=='scan' and daily.exists():payload['market']=json.loads(daily.read_text())
     # Verify encryption succeeds before attempting transmission. No report text is logged.
     cipher=encrypt_audit(payload)
-    msg_id=send(message)
+    try:msg_id=send(message)
+    except SystemExit:
+        # Retain verified market observations even when message acceptance fails.
+        log_audit(cipher);raise
     payload['accepted']=True;payload['message_id']=msg_id
     print('FA_SEND_ACCEPTED')
     log_audit(encrypt_audit(payload))
