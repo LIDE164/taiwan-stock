@@ -1,4 +1,5 @@
 {
   "date": "2027-01-02",
-  "mode": "qa"
+  "mode": "holiday",
+  "next_trading_day": "2027-01-04"
 }
