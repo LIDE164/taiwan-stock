@@ -45,9 +45,59 @@ def ix(rows):
             z[c]=r
     return z
 def pct(a,b):return 100*(a/b-1) if a is not None and b is not None and b>0 else None
+def save_revenue_observations(root, observed_at, sources):
+    """Append dated observations, never overwrite the first partial month."""
+    snapshots=defaultdict(dict)
+    for market, records in sources.items():
+        for c,r in ix(records).items():
+            mon=ym(r['資料年月'])
+            if mon>prior(observed_at.date()):raise ValueError('future revenue period')
+            snapshots['%04d%02d'%mon][c]=pct(n(r['營業收入-當月營收']),n(r['營業收入-去年當月營收']))
+    for month,rows in snapshots.items():
+        folder=root/month;folder.mkdir(parents=True,exist_ok=True)
+        payload=json.dumps({'observed_at':observed_at.isoformat(),'values':rows},ensure_ascii=False,sort_keys=True)
+        name=observed_at.strftime('%Y-%m-%dT%H%M%S%f')+'-'+hashlib.sha256(payload.encode()).hexdigest()[:12]+'.json'
+        path=folder/name
+        if not path.exists():path.write_text(payload)
+
+def previous_revenue_asof(root,month,today):
+    """Only observations available by this run date; absent rows do not erase known rows."""
+    observed=[]
+    for path in (root/month).glob('*.json'):
+        payload=json.loads(path.read_text())
+        stamp=dt.datetime.fromisoformat(payload['observed_at'])
+        if stamp.date()<=today: observed.append((stamp,path.name,payload['values']))
+    values={}
+    for stamp,name,rows in sorted(observed,key=lambda x:(x[0],x[1])):
+        values.update(rows)
+    return values
+
+def store_market_quotes(root,today,d):
+    """Archive validated same-day OHLCV independently of fundamental scan eligibility."""
+    if any(not isinstance(d.get(k),list) or len(d[k])<700 for k in ('twq','otq')):raise ValueError('quote feed incomplete')
+    dates={roc(r['Date']) for k in ('twq','otq') for r in d[k]}
+    if dates!={today}:raise ValueError('quote dates inconsistent or stale')
+    quotes={}
+    for m in ('tw','ot'):
+        for q in d[m+'q']:
+            c=code(q)
+            if re.fullmatch('[1-9][0-9]{3}',c) or c=='0050':
+                if c in quotes:raise ValueError('duplicate market quote '+c)
+                quotes[c]={'open':n(q.get('OpeningPrice',q.get('Open'))),'close':n(q.get('ClosingPrice',q.get('Close'))),'volume':n(q.get('TradeVolume',q.get('TradingShares'))),'high':n(q.get('HighestPrice',q.get('High'))),'low':n(q.get('LowestPrice',q.get('Low')))}
+    if '0050' not in quotes or len(quotes)<1600:raise ValueError('market quote coverage incomplete')
+    root.mkdir(parents=True,exist_ok=True)
+    daily=root/(str(today)+'.json')
+    if not daily.exists():daily.write_text(json.dumps(quotes,ensure_ascii=False))
 def run(today,baseline=False):
     with cf.ThreadPoolExecutor(max_workers=3) as ex:
-        fs={k:ex.submit(get,u) for k,u in U.items()};d={k:f.result() for k,f in fs.items()}
+        fs={k:ex.submit(get,u) for k,u in U.items()}
+        # Archive independent successful feeds even when another feed fails.
+        d={k:fs[k].result() for k in ('twq','otq')}
+        if not baseline:store_market_quotes(P/'market',today,d)
+        d.update({k:fs[k].result() for k in ('twr','otr')})
+        if all(isinstance(d[k],list) and len(d[k])>=700 for k in ('twr','otr')):
+            save_revenue_observations(P/'snapshots',dt.datetime.now(ZoneInfo('Asia/Taipei')),{'tw':d['twr'],'ot':d['otr']})
+        d.update({k:f.result() for k,f in fs.items() if k not in d})
     for k,v in d.items():
         if not isinstance(v,list) or len(v)<(0 if k.endswith('d') else 700):raise ValueError('feed incomplete '+k)
     dates={roc(r['Date']) for k in ['twq','otq','twv','otv','oti'] for r in d[k]}
@@ -59,7 +109,7 @@ def run(today,baseline=False):
     if raw.get('stat')!='OK' or raw.get('date')!=day.strftime('%Y%m%d') or len(raw.get('data',[]))<700:raise ValueError('TW institutional stale or incomplete')
     f=raw['fields'];a=f.index('外陸資買賣超股數(不含外資自營商)');b=f.index('投信買賣超股數')
     insts={'tw':{str(r[0]):(n(r[a]),n(r[b])) for r in raw['data']},'ot':{code(r):(n(r.get('Foreign Investors include Mainland Area Investors (Foreign Dealers excluded)-Difference')),n(r.get('SecuritiesInvestmentTrustCompanies-Difference'))) for r in d['oti']}}
-    counts=Counter();coverage={};rows=[];months=Counter();quarters=Counter();snapshots=defaultdict(dict);peers=defaultdict(list)
+    counts=Counter();coverage={};rows=[];months=Counter();quarters=Counter();peers=defaultdict(list);previous={}
     minmonth=prior(today) if today.day>10 else prior(today.replace(day=1)-dt.timedelta(days=1))
     maxmonth=prior(today)
     minquarter=(today.year,3) if (today.month,today.day)>=(11,15) else (today.year,2) if (today.month,today.day)>=(8,15) else (today.year,1) if (today.month,today.day)>=(5,16) else (today.year-1,4) if (today.month,today.day)>=(4,1) else (today.year-1,3)
@@ -72,8 +122,6 @@ def run(today,baseline=False):
         if len(universe)<.85*len(master) or len(general)<.8*len(universe) or len(core)<.95*len(general) or len(joined)<.80*len(core):raise ValueError(f'market join coverage inadequate {m}: master={len(master)} quoted={len(universe)} general={len(general)} core={len(core)} joined={len(joined)}')
         coverage[m]=dict(ordinary=len(master),quoted=len(universe),general_financial=len(general),core=len(core),institution_missing=len(core)-len(joined),joined=len(joined))
         counts['universe']+=len(master);counts['general']+=len(general);counts['missing_join']+=len(general)-len(joined)
-        for c,s in r.items():
-            mon=ym(s['資料年月']);snapshots['%04d%02d'%mon][c]=pct(n(s['營業收入-當月營收']),n(s['營業收入-去年當月營收']))
         for c in sorted(core):
             pe=n(v[c].get('PEratio',v[c].get('PriceEarningRatio')))
             if pe is not None and pe>0:peers[r[c]['產業別']].append(pe)
@@ -86,8 +134,9 @@ def run(today,baseline=False):
             rev,last,ytd,lytd=[n(s[k]) for k in ['營業收入-當月營收','營業收入-去年當月營收','累計營業收入-當月累計營收','累計營業收入-去年累計營收']]
             yoy=pct(rev,last);prev=pct(ytd-rev,lytd-last) if mon[1]>1 and None not in (rev,last,ytd,lytd) else None
             if mon[1]==1:
-                sf=P/'snapshots'/f'{mon[0]-1}12.json'
-                if sf.exists():prev=json.loads(sf.read_text()).get(c)
+                key=f'{mon[0]-1}12'
+                if key not in previous:previous[key]=previous_revenue_asof(P/'snapshots',key,today)
+                prev=previous[key].get(c)
             sales,op,eps=[n(g.get(k)) for k in ['營業收入','營業利益（損失）','基本每股盈餘（元）']];pe=n(w.get('PEratio',w.get('PriceEarningRatio')));foreign,trust=inst[c]
             if None in (close,change,value,vol,yoy,prev,sales,op,eps,pe,foreign,trust) or min(close,vol,sales,close-change)<=0:counts['missing_metric']+=1;continue
             rows.append(dict(code=c,name=s['公司名稱'],market=m,industry=s['產業別'],close=close,turnover=value,yoy=yoy,prior_growth=prev,acceleration=yoy-prev,margin=op/sales*100,eps=eps,pe=pe,flow_pct=(foreign+trust)/vol*100,day_return=change/(close-change)*100,disposition=c in dis,month='%04d-%02d'%mon,quarter='%dQ%d'%quarter))
@@ -112,21 +161,6 @@ def run(today,baseline=False):
         if x['industry'] not in seen:
             selected.append(x);seen.add(x['industry'])
         if len(selected)==5:break
-    # Retain snapshots and first dated report, do not rewrite prior observations.
-    (P/'snapshots').mkdir(exist_ok=True)
-    for mon,items in snapshots.items():
-        sp=P/'snapshots'/(mon+'.json')
-        if not sp.exists():sp.write_text(json.dumps(items,ensure_ascii=False))
-    if not baseline:
-        market=P/'market';market.mkdir(exist_ok=True)
-        daily=market/(str(day)+'.json')
-        quotes={}
-        for m in ['tw','ot']:
-            for q in d[m+'q']:
-                c=code(q)
-                if re.fullmatch('[1-9][0-9]{3}',c) or c=='0050':
-                    quotes[c]={'open':n(q.get('OpeningPrice',q.get('Open'))),'close':n(q.get('ClosingPrice',q.get('Close'))),'volume':n(q.get('TradeVolume',q.get('TradingShares'))),'high':n(q.get('HighestPrice',q.get('High'))),'low':n(q.get('LowestPrice',q.get('Low')))}
-        if not daily.exists():daily.write_text(json.dumps(quotes,ensure_ascii=False))
     return dict(version='FA-v1.0' ,asof=str(today),quote_date=str(day),coverage=coverage,months=dict(months),quarters=dict(quarters),counts=dict(counts),qualified_count=len(passed),selected=selected,qualified=passed,sources={**U,'twi':inst_url})
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--baseline',action='store_true');args=p.parse_args();today=dt.datetime.now(ZoneInfo('Asia/Taipei')).date()
